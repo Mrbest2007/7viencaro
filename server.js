@@ -72,7 +72,7 @@ function makeRoom(code, hostToken, hostName) {
     spectators: new Map(),
     phase: 'lobby', board: emptyBoard(), xSeat: null, turn: 1,
     clocks: { 1: CLOCK_MS, 2: CLOCK_MS }, turnStart: 0,
-    score: [0, 0], round: 0, moveCount: 0, lastMove: null,
+    score: [0, 0], round: 0, matchId: null, moveCount: 0, lastMove: null,
     winLine: null, result: null, phaseEndsAt: 0, timers: [], cheerAt: new Map()
   };
 }
@@ -92,7 +92,7 @@ function publicState(room, token) {
     spectators: [...room.spectators.values()].map((s) => s.name),
     xSeat: room.xSeat, turn: room.turn,
     clocks: { 1: remaining(room, 1), 2: remaining(room, 2) },
-    serverNow: now(), score: room.score, round: room.round,
+    serverNow: now(), score: room.score, round: room.round, matchId: room.matchId,
     board: room.board.join(''), moveCount: room.moveCount, lastMove: room.lastMove,
     winLine: room.winLine, result: room.result, phaseEndsAt: room.phaseEndsAt,
     you: { role, seat }
@@ -122,6 +122,7 @@ function startRound(room) {
   room.timers.forEach(clearTimeout); room.timers = [];
   room.board = emptyBoard(); room.moveCount = 0; room.lastMove = null;
   room.winLine = null; room.result = null; room.round += 1;
+  room.matchId = crypto.randomBytes(16).toString('hex');
   room.xSeat = crypto.randomInt(2);          // gieo quẻ: ai trúng thì cầm X (Hoa Mai) và đi trước
   room.turn = 1; room.clocks = { 1: CLOCK_MS, 2: CLOCK_MS };
   room.phase = 'spin'; room.phaseEndsAt = now() + SPIN_MS;
@@ -213,6 +214,7 @@ function handleApi(body) {
     }
     case 'move': {
       if (seat < 0) return { ok: false, error: 'Khán giả không đặt quân được' };
+      if (body.matchId && body.matchId !== room.matchId) return { ok: false, error: 'Ván đó đã kết thúc' };
       const err = playMove(room, seat, Number(body.r), Number(body.c));
       return err ? { ok: false, error: err } : { ok: true };
     }

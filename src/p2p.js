@@ -16,6 +16,7 @@ window.BVN_P2PNet = function (hooks) {
   var PREFIX = 'bvn-caro-101-', BEAT = 3000, DEAD = 15000, WAIT = 15000;
   var E = window.BVN_Engine;
   var link = null;     // kết nối hiện tại: chủ phòng hoặc khách
+  var gen = 0;         // tăng mỗi lần đóng / tạo phòng
 
   function newPeer(id) { var o = { config: { iceServers: ICE } }; return id ? new window.Peer(id, o) : new window.Peer(o); }
   function safeSend(conn, msg) { try { if (conn.open) conn.send(msg); } catch (e) { /* */ } }
@@ -37,7 +38,7 @@ window.BVN_P2PNet = function (hooks) {
   /* ---------- Chủ phòng ---------- */
   function host(body) {
     return new Promise(function (resolve) {
-      var tries = 0;
+      var tries = 0, my = gen;
       (function attempt() {
         var out = E.handleApi(body);
         if (!out.ok) return resolve(out);
@@ -52,6 +53,7 @@ window.BVN_P2PNet = function (hooks) {
         L.peer = newPeer(PREFIX + out.code);
         L.peer.on('open', function () {
           if (done) return;
+          if (my !== gen) return end(fail('Đã huỷ'));
           link = L; L.timer = setInterval(function () { beatHost(L); }, BEAT); end(out);
         });
         L.peer.on('connection', function (conn) { accept(L, conn); });
@@ -171,7 +173,7 @@ window.BVN_P2PNet = function (hooks) {
   return {
     code: null, token: null,
     api: function (body) {
-      if (body.action === 'create') { shut(link); link = null; return host(body); }
+      if (body.action === 'create') { gen++; shut(link); link = null; return host(body); }
       var code = body.code;
       if (link && link.code === code && link.host) return Promise.resolve(E.handleApi(body));
       if (!link || link.code !== code || link.broken || link.waiting) { shut(link); link = guest(code); }
@@ -185,7 +187,7 @@ window.BVN_P2PNet = function (hooks) {
       room.players[0].clients.add({ write: function (chunk) { setTimeout(function () { dispatch(L, chunk); }, 0); }, end: function () { /* */ } });
       E.broadcast(room);
     },
-    close: function () { shut(link); link = null; hooks.online(true); },
+    close: function () { gen++; shut(link); link = null; hooks.online(true); },
     send: function (action, extra) {
       var b = { action: action, code: this.code, token: this.token };
       for (var k in extra || {}) b[k] = extra[k];

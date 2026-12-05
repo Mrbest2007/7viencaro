@@ -406,13 +406,32 @@ function nameOf(seat) { var p = S.players[seat]; return p ? p.name : '…'; }
 function boardArr(s) { var a = new Array(N * N); for (var i = 0; i < N * N; i++) a[i] = s.board.charCodeAt(i) - 48; return a; }
 
 function onState(s) {
+  // Bỏ gói tin của phòng khác, hoặc của ván cũ trong cùng phòng
+  if (mode === 'online' && s.code !== Net.code) return;
+  if (S && S.code === s.code && s.round < S.round) return;
   var prev = S;
+  if (!prev || prev.code !== s.code || prev.matchId !== s.matchId) { resetMatchUI(); prev = null; }
   S = s; recvAt = performance.now();
-  if (prev && prev.round !== s.round) { sel = null; }
   if (s.phase === 'lobby') { show('lobby'); renderLobby(); }
   else if (s.phase === 'spin' || s.phase === 'countdown') { show('spin'); renderSpin(); }
   else { show('game'); renderGame(prev); }
 }
+
+// Xoá mọi thứ thuộc về ván / phòng trước (cả dữ liệu tạm lẫn hình trên màn hình)
+function resetMatchUI() {
+  sel = null; pending = false;
+  drawn = ''; drawnMatch = null; resultShown = null;
+  spinFx = { match: null, rattled: false, revealed: false, count: 0 };
+  ['#pieces', '#sparks', '#feed', '#r-score', '#hint'].forEach(function (q) { $(q).innerHTML = ''; });
+  ['#winline', '#last', '#ghost', '#ghost-tip'].forEach(function (q) { $(q).style.display = 'none'; });
+  ['#result', '#stick', '#reveal'].forEach(function (q) { $(q).classList.remove('show'); });
+  $('#count').style.visibility = 'hidden';
+  screens.game.classList.remove('over', 'spec');
+  var rw = $('#r-wait'); if (rw) rw.remove();
+  var mc = $('#mini-c'); mc.getContext('2d').clearRect(0, 0, mc.width, mc.height);
+}
+// Mỗi lần tạo / vào / rời phòng tăng số này; câu trả lời đến muộn của lần trước bị bỏ qua
+var entry = 0;
 
 /* ================= Máy chủ (online) ================= */
 var Net = {
@@ -427,9 +446,9 @@ var Net = {
     this.close(); this.code = code; this.token = token; ss.set('bvn:tok:' + code, token);
     var es = new EventSource(SERVER + '/events?code=' + encodeURIComponent(code) + '&token=' + encodeURIComponent(token));
     this.es = es;
-    es.addEventListener('state', function (e) { $('#conn').classList.remove('on'); self.retry = 0; if (mode === 'online') onState(JSON.parse(e.data)); });
-    es.addEventListener('cheer', function (e) { onCheer(JSON.parse(e.data)); });
-    es.addEventListener('closed', function (e) { var d = JSON.parse(e.data); self.close(); ss.del('bvn:tok:' + code); onClosed(d); });
+    es.addEventListener('state', function (e) { if (self.es !== es) return; $('#conn').classList.remove('on'); self.retry = 0; if (mode === 'online') onState(JSON.parse(e.data)); });
+    es.addEventListener('cheer', function (e) { if (self.es === es) onCheer(JSON.parse(e.data)); });
+    es.addEventListener('closed', function (e) { if (self.es !== es) return; var d = JSON.parse(e.data); self.close(); ss.del('bvn:tok:' + code); onClosed(d); });
     es.onerror = function () {
       if (mode !== 'online' || self.es !== es) return;
       $('#conn').classList.add('on');
@@ -480,9 +499,12 @@ function inviteLink(code) {
 
 function createRoom() {
   if (!onlineReady()) return;
+  var my = ++entry;
   askName('Tạo phòng').then(function (name) {
-    if (!name) return;
+    if (!name || my !== entry) return;
+    Net.close(); S = null; resetMatchUI();
     Net.api({ action: 'create', name: name }).then(function (j) {
+      if (my !== entry) return;
       if (!j.ok) return toast(j.error);
       mode = 'online'; Net.connect(j.code, j.token); setUrl(j.code);
     });
@@ -492,11 +514,15 @@ function joinRoom(code) {
   code = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (code.length !== 4) return toast('Mã phòng gồm 4 ký tự');
   if (!onlineReady()) return;
+  var my = ++entry;
+  Net.close(); S = null; resetMatchUI();
   var tok = ss.get('bvn:tok:' + code);
   var fresh = function () {
     askName('Vào phòng').then(function (name) {
+      if (my !== entry) return;
       if (!name) { setUrl(null); return; }
       Net.api({ action: 'join', code: code, name: name }).then(function (j) {
+        if (my !== entry) return;
         if (!j.ok) { setUrl(null); return toast(j.error); }
         if (j.role === 'spectator') toast('Phòng đã đủ 2 người · bạn vào xem với vai Khán giả', 3600);
         mode = 'online'; Net.connect(code, j.token); setUrl(code);
@@ -505,6 +531,7 @@ function joinRoom(code) {
   };
   if (!tok) return fresh();
   Net.api({ action: 'join', code: code, token: tok }).then(function (j) {
+    if (my !== entry) return;
     if (j.ok && j.token === tok) { mode = 'online'; Net.connect(code, tok); setUrl(code); }
     else { ss.del('bvn:tok:' + code); fresh(); }
   });
@@ -517,8 +544,11 @@ function onClosed(d) {
   toast(msg, 4000); goHome();
 }
 function goHome() {
+  entry++;
   if (mode === 'ai') Local.stop();
-  Net.close(); mode = null; S = null; sel = null; setUrl(null);
+  if (Net.code) ss.del('bvn:tok:' + Net.code);
+  Net.close(); Net.code = Net.token = null; mode = null; S = null; setUrl(null);
+  resetMatchUI();
   show('home');
 }
 function leave() {
@@ -532,8 +562,7 @@ function leave() {
   var player = isPlayer();
   confirmBox('Rời phòng?', player ? 'Phòng sẽ đóng và tỷ số của cả hai người bị xoá.' : 'Bạn sẽ thôi xem ván đấu này.', 'Rời phòng').then(function (ok) {
     if (!ok) return;
-    var code = Net.code;
-    Net.send('leave').then(function () { ss.del('bvn:tok:' + code); });
+    Net.send('leave');
     goHome();
   });
 }
@@ -546,7 +575,7 @@ var Local = {
     this.stop(); this.level = lv;
     this.st = { local: true, v: VERSION, code: null, phase: 'lobby', level: lv,
       players: [{ seat: 0, name: name, online: true }, { seat: 1, name: 'Máy · ' + LEVELS[lv], online: true }],
-      spectators: [], xSeat: 0, turn: 1, clocks: { 1: CLOCK_MS, 2: CLOCK_MS }, score: [0, 0], round: 0,
+      spectators: [], xSeat: 0, turn: 1, clocks: { 1: CLOCK_MS, 2: CLOCK_MS }, score: [0, 0], round: 0, matchId: null,
       board: new Array(N * N).fill(0), moveCount: 0, lastMove: null, winLine: null, result: null, phaseEndsAt: 0, turnStart: 0,
       you: { role: 'player', seat: 0 } };
     this.newRound();
@@ -565,6 +594,7 @@ var Local = {
     var self = this, st = this.st;
     this.stop();
     st.board = new Array(N * N).fill(0); st.moveCount = 0; st.lastMove = null; st.winLine = null; st.result = null; st.round += 1;
+    st.matchId = 'ai-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
     st.xSeat = Math.random() < 0.5 ? 0 : 1; st.turn = 1; st.clocks = { 1: CLOCK_MS, 2: CLOCK_MS };
     st.phase = 'spin'; st.phaseEndsAt = this.now() + SPIN_MS; this.emit();
     this.timers.push(setTimeout(function () {
@@ -613,7 +643,8 @@ var Local = {
 function playAI() {
   askName('Bắt đầu').then(function (name) {
     if (!name) return;
-    Net.close(); mode = 'ai'; Local.start(name, level);
+    entry++; Net.close(); Net.code = Net.token = null; S = null; resetMatchUI();
+    mode = 'ai'; Local.start(name, level);
   });
 }
 
@@ -683,11 +714,11 @@ $('#btn-copy').addEventListener('click', function () {
 });
 
 /* ================= Gieo quẻ ================= */
-var spinFx = { round: -1, rattled: false, revealed: false, count: 0 };
+var spinFx = { match: null, rattled: false, revealed: false, count: 0 };
 function renderSpin() {
   var s = S;
-  if (spinFx.round !== s.round) {
-    spinFx = { round: s.round, rattled: false, revealed: false, count: 0 };
+  if (spinFx.match !== s.matchId) {
+    spinFx = { match: s.matchId, rattled: false, revealed: false, count: 0 };
     $('#stick').classList.remove('show'); $('#reveal').classList.remove('show');
     $('#count').style.visibility = 'hidden';
   }
@@ -829,7 +860,8 @@ function onCellTap(r, c) {
 function commitMove(r, c) {
   if (mode === 'ai') { Local.move(0, r, c); return; }
   pending = true;
-  Net.send('move', { r: r, c: c }).then(function (j) { pending = false; if (!j.ok) toast(j.error); });
+  var my = entry, match = S.matchId;
+  Net.send('move', { r: r, c: c, matchId: match }).then(function (j) { if (my !== entry || !S || S.matchId !== match) return; pending = false; if (!j.ok) toast(j.error); });
 }
 function drawGhost() {
   var g = $('#ghost');
@@ -847,13 +879,13 @@ function placeTip() {
 }
 
 /* Vẽ quân */
-var drawn = '', drawnRound = -1;
+var drawn = '', drawnMatch = null;
 function pieceHTML(sym, r, c, extra) {
   return '<div class="pc' + (extra || '') + '" data-i="' + (r * N + c) + '" style="left:' + (c * CELL + 2) + 'px;top:' + (r * CELL + 2) + 'px"><svg viewBox="0 0 40 40"><use href="#' + (sym === 1 ? 's-mai' : 's-lixi') + '"/></svg></div>';
 }
 function renderPieces() {
   var b = S.board, box = $('#pieces');
-  if (drawnRound !== S.round || drawn.length !== b.length) { box.innerHTML = ''; drawn = new Array(N * N + 1).join('0'); drawnRound = S.round; }
+  if (drawnMatch !== S.matchId || drawn.length !== b.length) { box.innerHTML = ''; drawn = new Array(N * N + 1).join('0'); drawnMatch = S.matchId; }
   var add = '';
   for (var i = 0; i < b.length; i++) {
     if (b[i] !== drawn[i] && b[i] !== '0') {
@@ -900,7 +932,7 @@ function drawMini() {
 }
 
 /* ================= Màn hình ván chơi ================= */
-var resultRound = -1;
+var resultShown = null;
 function renderGame(prev) {
   var s = S, spec = !isPlayer(), scr = screens.game;
   scr.classList.toggle('spec', spec);
@@ -938,12 +970,12 @@ function renderGame(prev) {
   var res = $('#result');
   if (s.phase === 'over') {
     fillResult();
-    if (resultRound !== s.round) {
-      resultRound = s.round; res.classList.add('show');
+    if (resultShown !== s.matchId) {
+      resultShown = s.matchId; res.classList.add('show');
       View.reset(true);
       celebrate();
     }
-  } else { res.classList.remove('show'); resultRound = s.phase === 'play' ? -1 : resultRound; }
+  } else res.classList.remove('show');
   if (prev && (prev.phase === 'spin' || prev.phase === 'countdown') && s.phase === 'play') { Sfx.beep(true); View.reset(false); }
 }
 function updateClocks() {
@@ -1011,6 +1043,7 @@ function celebrate() {
   if (lost) Sfx.lose(); else Sfx.ting();
   if (r.reason === 'draw') return;
   setTimeout(function () {
+    if (!S || S.matchId !== s.matchId) return;
     var p;
     if (s.winLine) { var a = s.winLine[0], b = s.winLine[s.winLine.length - 1]; p = View.screenOf((a[0] + b[0]) / 2, (a[1] + b[1]) / 2); }
     else { var wr = View.rect(); p = { x: wr.left + wr.width / 2, y: wr.top + wr.height / 2 }; }

@@ -36,7 +36,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const html = fs.readFileSync(path.join(__dirname, '..', 'dist', 'index.html'));
   const srv = http.createServer((q, s) => { s.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); s.end(html); }).listen(3124);
   const browser = await chromium.launch();
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const ctx = await browser.newContext({ viewport: { width: Number(process.env.W) || 390, height: Number(process.env.H) || 844 }, hasTouch: !process.env.W });
   await ctx.route(/unpkg\.com|fonts\.(googleapis|gstatic)/, (r) => r.fulfill({ contentType: /unpkg/.test(r.request().url()) ? 'text/javascript' : 'text/css', body: /unpkg/.test(r.request().url()) ? FAKE : '' }));
   const errors = [];
   const URL = 'http://localhost:3124/';
@@ -79,6 +79,31 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const D = await page(); await D.goto(URL + '?room=' + code2); await D.fill('#m-name-i', 'D'); await D.click('#m-name-ok'); await D.waitForSelector('#scr-lobby.on');
   await A.click('#scr-lobby [data-act="leave"]'); await A.click('#m-confirm-ok'); await wait(1500);
   assert.strictEqual(await D.evaluate(() => document.querySelector('.screen.on').id), 'scr-home'); console.log('  ✓ Chủ phòng rời → khách về sảnh');
+  // Bàn cờ không được dính dữ liệu của phòng / ván trước
+  const view = (p) => p.evaluate(() => ({ pieces: document.querySelectorAll('#pieces .pc').length, win: document.getElementById('winline').style.display === 'block', result: document.getElementById('result').classList.contains('show'), feed: document.getElementById('feed').children.length }));
+  const clean = { pieces: 0, win: false, result: false, feed: 0 };
+  async function aiGame(p) {   // chơi với máy, đặt 1 quân rồi đếm
+    await p.click('#btn-ai'); await p.fill('#m-name-i', 'Máy'); await p.click('#m-name-ok'); await p.waitForSelector('#scr-game.on', { timeout: 10000 }); await wait(2000);
+    return { v: await view(p), s: await state(p) };
+  }
+  // A đã đánh xong 1 ván ở phòng đầu tiên; giờ vào phòng mới
+  await A.bringToFront(); await A.click('#btn-create'); await A.fill('#m-name-i', 'Chủ'); await A.click('#m-name-ok'); await A.waitForSelector('#scr-lobby.on');
+  const code3 = await A.textContent('#code-sm');
+  const G = await page(); await G.goto(URL + '?room=' + code3); await G.fill('#m-name-i', 'G'); await G.click('#m-name-ok'); await G.waitForSelector('#scr-lobby.on');
+  await A.click('#btn-start');
+  await A.waitForSelector('#scr-spin.on'); assert.strictEqual(await A.evaluate(() => document.getElementById('reveal').classList.contains('show')), false, 'Gieo quẻ còn kết quả cũ');
+  for (const p of [A, G]) await p.waitForSelector('#scr-game.on', { timeout: 10000 });
+  await wait(400);
+  assert.deepStrictEqual(await view(A), clean, 'Phòng mới còn dữ liệu ván cũ: ' + JSON.stringify(await view(A)));
+  console.log('  ✓ Phòng mới: bàn cờ trống');
+  await A.click('#scr-game [data-act="leave"]'); await A.click('#m-confirm-ok'); await wait(1000);
+  const g1 = await aiGame(A); assert.strictEqual(g1.v.pieces, g1.s.moveCount);
+  await play(A, 3, 3); await wait(2000); assert((await view(A)).pieces >= 1);
+  await A.click('#scr-game [data-act="leave"]'); await A.click('#m-confirm-ok'); await wait(500);
+  const g2 = await aiGame(A); assert.strictEqual(g2.v.pieces, g2.s.moveCount, 'Ván máy mới còn quân cũ: ' + g2.v.pieces + ' quân hiện, ' + g2.s.moveCount + ' nước thật');
+  console.log('  ✓ Chơi với máy lần 2: không còn quân cũ');
+  assert.deepStrictEqual(await A.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('bvn:tok:'))), []);
+  console.log('  ✓ Không còn mã phòng cũ trong sessionStorage');
   const F = await page(); await F.goto(URL + '?room=ZZZZ'); await F.fill('#m-name-i', 'F'); await F.click('#m-name-ok'); await wait(900);
   assert((await F.textContent('#toast')).includes('Không tìm thấy phòng')); console.log('  ✓ Mã sai báo lỗi');
   assert.deepStrictEqual(errors, []);
