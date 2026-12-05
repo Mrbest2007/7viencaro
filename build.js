@@ -11,7 +11,7 @@ const a = server.indexOf('const N = 25;'), b = server.indexOf('/* ---------- HTT
 if (a < 0 || b < 0) throw new Error('Không tìm thấy phần luật phòng trong server.js');
 const engine = `window.BVN_Engine = (function () {
 'use strict';
-const VERSION = '1.0.1';
+const VERSION = '1.2.0';
 const crypto = {
   randomInt: (n) => window.crypto.getRandomValues(new Uint32Array(1))[0] % n,
   randomBytes: (n) => { const u = window.crypto.getRandomValues(new Uint8Array(n)); return { toString: () => Array.from(u, (x) => x.toString(16).padStart(2, '0')).join('') }; }
@@ -20,18 +20,20 @@ ${server.slice(a, b)}
 return { rooms, handleApi, broadcast, dissolve };
 })();`;
 
+const music = fs.readFileSync(path.join(__dirname, 'src', 'lobby-music.mp3')).toString('base64');
+
 const html = `<!doctype html>
 <html lang="vi">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="version" content="1.0.1">
-<meta name="description" content="Bảy Viên Ngọc Caro – game caro 7 quân ngày Tết, chơi online với bạn bè hoặc chơi với máy. Phiên bản 1.0.1">
+<meta name="version" content="1.2.0">
+<meta name="description" content="7 Viên Ngọc Caro – game caro 7 quân ngày Tết, chơi online với bạn bè hoặc chơi với máy. Phiên bản 1.2.0">
 <meta name="theme-color" content="#B3100E">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 40 40%27%3E%3Cg transform=%27translate(20 21)%27 fill=%27%23FFD23F%27 stroke=%27%23C26A00%27%3E%3Cellipse cy=%27-9.5%27 rx=%277%27 ry=%279.5%27/%3E%3Cellipse cy=%27-9.5%27 rx=%277%27 ry=%279.5%27 transform=%27rotate(72)%27/%3E%3Cellipse cy=%27-9.5%27 rx=%277%27 ry=%279.5%27 transform=%27rotate(144)%27/%3E%3Cellipse cy=%27-9.5%27 rx=%277%27 ry=%279.5%27 transform=%27rotate(216)%27/%3E%3Cellipse cy=%27-9.5%27 rx=%277%27 ry=%279.5%27 transform=%27rotate(288)%27/%3E%3Ccircle r=%275%27 fill=%27%23E8741A%27/%3E%3C/g%3E%3C/svg%3E">
-<title>Bảy Viên Ngọc Caro · Phiên bản 1.0.1</title>
+<title>7 Viên Ngọc Caro · Phiên bản 1.2.0</title>
 <!--
-  Bảy Viên Ngọc Caro — phiên bản 1.0.1
+  7 Viên Ngọc Caro — phiên bản 1.2.0
   - Chơi với máy: mở thẳng file này trong trình duyệt.
   - Chơi online: chạy "node server.js" (file này nằm cùng thư mục), rồi mở http://localhost:3000
   - Nếu đặt file HTML ở chỗ khác với máy chủ, khai báo địa chỉ máy chủ:
@@ -46,6 +48,7 @@ ${src('style.css')}
 </head>
 <body>
 ${src('body.html')}
+<script type="text/plain" id="lobby-music-b64">${music}</script>
 <script>
 ${qr}
 </script>
@@ -63,7 +66,7 @@ ${src('app.js')}
 </html>
 `;
 fs.mkdirSync(path.join(__dirname, 'dist'), { recursive: true });
-fs.writeFileSync(path.join(__dirname, 'dist', 'bay-vien-ngoc-caro-v1.0.1.html'), html);
+fs.writeFileSync(path.join(__dirname, 'dist', 'bay-vien-ngoc-caro-v1.2.0.html'), html);
 fs.writeFileSync(path.join(__dirname, 'dist', 'index.html'), html);
 fs.copyFileSync(path.join(__dirname, 'server.js'), path.join(__dirname, 'dist', 'server.js'));
 console.log('OK', (html.length / 1024).toFixed(1) + ' KB');

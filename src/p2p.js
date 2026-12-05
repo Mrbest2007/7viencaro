@@ -13,7 +13,7 @@ window.BVN_P2PNet = function (hooks) {
         'turns:global.relay.metered.ca:443?transport=tcp'
       ], username: '040eb74c8bc6cf8cbd7b5af7', credential: 'sdrd1ZjilwZSg98e' }
   ];
-  var PREFIX = 'bvn-caro-101-', BEAT = 3000, DEAD = 15000, WAIT = 15000;
+  var PREFIX = 'bvn-caro-110-', BEAT = 3000, DEAD = 15000, WAIT = 15000;
   var E = window.BVN_Engine;
   var link = null;     // kết nối hiện tại: chủ phòng hoặc khách
   var gen = 0;         // tăng mỗi lần đóng / tạo phòng

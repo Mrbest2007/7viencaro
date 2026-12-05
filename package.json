@@ -1,6 +1,6 @@
 {
   "name": "bay-vien-ngoc-caro",
-  "version": "1.0.1",
+  "version": "1.2.0",
   "description": "Bảy Viên Ngọc Caro – game caro 7 quân ngày Tết, chơi online trong trình duyệt",
   "main": "server.js",
   "scripts": {

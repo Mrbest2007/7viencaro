@@ -26,7 +26,7 @@ async function until(fn, ms = 9000) { const t = Date.now(); while (Date.now() - 
 
 server.listen(PORT, async () => {
   try {
-    const page = await fetch(BASE + '/'); assert.strictEqual(page.status, 200); assert((await page.text()).includes('Phiên bản 1.0.1')); console.log('  ✓ Máy chủ phục vụ file game v1.0');
+    const page = await fetch(BASE + '/'); assert.strictEqual(page.status, 200); assert((await page.text()).includes('Phiên bản 1.2.0')); console.log('  ✓ Máy chủ phục vụ file game v1.0');
     const h = await api({ action: 'create', name: 'Mứt Dừa<script>' }); assert(h.ok && /^[A-Z0-9]{4}$/.test(h.code)); console.log('  ✓ Tạo phòng, mã', h.code);
     const A = listen(h.code, h.token);
     const g = await api({ action: 'join', code: h.code, name: 'Bánh Chưng' }); assert(g.ok && g.role === 'player' && g.seat === 1);
@@ -37,8 +37,11 @@ server.listen(PORT, async () => {
     assert.strictEqual(A.last.players[0].name, 'Mứt Dừascript'); console.log('  ✓ Biệt danh được làm sạch, không lộ token:', !JSON.stringify(A.last).includes(h.token));
     assert.strictEqual((await api({ action: 'start', code: h.code, token: g.token })).ok, false); console.log('  ✓ Chỉ chủ phòng bắt đầu được');
     assert.strictEqual((await api({ action: 'start', code: h.code, token: h.token })).ok, true);
-    await until(() => C.last && C.last.phase === 'spin'); const xSeat = C.last.xSeat; console.log('  ✓ Gieo quẻ: ghế', xSeat, 'đi trước (X)');
-    await until(() => C.last.phase === 'countdown'); await until(() => C.last.phase === 'play'); console.log('  ✓ Đếm ngược 3 giây rồi vào ván');
+    await until(() => C.last && C.last.phase === 'spin' && C.last.waitShake); assert.strictEqual(C.last.xSeat, null);
+    assert(!(await api({ action: 'shake', code: h.code, token: s.token })).ok); console.log('  ✓ Khán giả không lắc ống xăm được');
+    assert((await api({ action: 'shake', code: h.code, token: g.token })).ok);
+    await until(() => !C.last.waitShake); const xSeat = C.last.xSeat; console.log('  ✓ Gieo quẻ: ghế', xSeat, 'đi trước (X)');
+    await until(() => C.last.phase === 'countdown', 12000); await until(() => C.last.phase === 'play'); console.log('  ✓ Đếm ngược 3 giây rồi vào ván');
     const tokX = xSeat === 0 ? h.token : g.token, tokO = xSeat === 0 ? g.token : h.token;
     const bad = await api({ action: 'move', code: h.code, token: tokO, r: 0, c: 0 }); assert(!bad.ok); console.log('  ✓ Không cho đi sai lượt:', bad.error);
     assert(!(await api({ action: 'move', code: h.code, token: s.token, r: 0, c: 0 })).ok); console.log('  ✓ Khán giả không đặt quân được');
@@ -55,7 +58,8 @@ server.listen(PORT, async () => {
     await api({ action: 'cheer', code: h.code, token: s.token, kind: 'fire' });
     await until(() => A.cheers.length && B.cheers.length && C.cheers.length); assert.strictEqual(A.cheers[0].kind, 'fire'); console.log('  ✓ Pháo hoa của khán giả tới mọi màn hình');
     assert((await api({ action: 'newRound', code: h.code, token: g.token })).ok);
-    await until(() => A.last.phase === 'play' && A.last.round === 2); console.log('  ✓ Ván mới: giữ tỷ số', A.last.score.join('-'), ', gieo quẻ lại');
+    await until(() => A.last.waitShake && A.last.round === 2); assert((await api({ action: 'shake', code: h.code, token: h.token })).ok);
+    await until(() => A.last.phase === 'play' && A.last.round === 2, 15000); console.log('  ✓ Ván mới: giữ tỷ số', A.last.score.join('-'), ', gieo quẻ lại');
     const room = rooms.get(h.code); room.turnStart -= 181000; // giả lập hết 3 phút
     await until(() => A.last.phase === 'over'); assert.strictEqual(A.last.result.reason, 'timeout');
     const loser = A.last.turn === 1 ? A.last.xSeat : 1 - A.last.xSeat; assert.strictEqual(A.last.result.winnerSeat, 1 - loser); console.log('  ✓ Hết 3 phút → thua');

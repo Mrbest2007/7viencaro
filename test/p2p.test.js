@@ -40,7 +40,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   await ctx.route(/unpkg\.com|fonts\.(googleapis|gstatic)/, (r) => r.fulfill({ contentType: /unpkg/.test(r.request().url()) ? 'text/javascript' : 'text/css', body: /unpkg/.test(r.request().url()) ? FAKE : '' }));
   const errors = [];
   const URL = 'http://localhost:3124/';
-  async function page() { const p = await ctx.newPage(); p.on('pageerror', (e) => errors.push(e.message)); return p; }
+  async function page() {
+    const p = await ctx.newPage(); p.on('pageerror', (e) => errors.push(e.message));
+    // bỏ qua màn "Vào chơi" mỗi lần tải trang
+    await p.addInitScript(() => addEventListener('DOMContentLoaded', () => { const g = document.getElementById('enter-gate'); if (g) g.click(); }));
+    return p;
+  }
+  async function shake(p) { await p.bringToFront(); await p.waitForSelector('#btn-shake', { state: 'visible' }); await p.click('#btn-shake'); }
   const state = (p) => p.evaluate(() => window.BVN.state());
   const A = await page(); await A.goto(URL);
   await A.click('#btn-create'); await A.fill('#m-name-i', 'Chủ'); await A.click('#m-name-ok');
@@ -51,8 +57,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const B = await join('Khách 1'), C = await join('Khán giả');
   assert.strictEqual((await state(B)).you.role, 'player'); assert.strictEqual((await state(C)).you.role, 'spectator');
   console.log('  ✓ Người chơi 2 và khán giả vào được');
-  await A.click('#btn-start');
-  for (const [n, p] of [['A', A], ['B', B], ['C', C]]) await p.waitForSelector('#scr-game.on', { timeout: 10000 }).catch(async (e) => { console.log('KẸT', n, JSON.stringify(await p.evaluate(() => ({ s: window.BVN.state() && window.BVN.state().phase, you: window.BVN.state() && window.BVN.state().you, scr: document.querySelector('.screen.on').id, vis: document.visibilityState, players: window.BVN.state() && window.BVN.state().players })))); throw e; });
+  await A.click('#btn-start'); await shake(A);
+  for (const [n, p] of [['A', A], ['B', B], ['C', C]]) await p.waitForSelector('#scr-game.on', { timeout: 20000 }).catch(async (e) => { console.log('KẸT', n, JSON.stringify(await p.evaluate(() => ({ s: window.BVN.state() && window.BVN.state().phase, you: window.BVN.state() && window.BVN.state().you, scr: document.querySelector('.screen.on').id, vis: document.visibilityState, players: window.BVN.state() && window.BVN.state().players })))); throw e; });
   await wait(500);
   const x = (await state(A)).xSeat, X = x === 0 ? A : B, O = x === 0 ? B : A;
   async function play(p, r, c) {
@@ -83,7 +89,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const view = (p) => p.evaluate(() => ({ pieces: document.querySelectorAll('#pieces .pc').length, win: document.getElementById('winline').style.display === 'block', result: document.getElementById('result').classList.contains('show'), feed: document.getElementById('feed').children.length }));
   const clean = { pieces: 0, win: false, result: false, feed: 0 };
   async function aiGame(p) {   // chơi với máy, đặt 1 quân rồi đếm
-    await p.click('#btn-ai'); await p.fill('#m-name-i', 'Máy'); await p.click('#m-name-ok'); await p.waitForSelector('#scr-game.on', { timeout: 10000 }); await wait(2000);
+    await p.click('#btn-ai'); await p.fill('#m-name-i', 'Máy'); await p.click('#m-name-ok'); await shake(p); await p.waitForSelector('#scr-game.on', { timeout: 20000 }); await wait(2000);
     return { v: await view(p), s: await state(p) };
   }
   // A đã đánh xong 1 ván ở phòng đầu tiên; giờ vào phòng mới
@@ -92,7 +98,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const G = await page(); await G.goto(URL + '?room=' + code3); await G.fill('#m-name-i', 'G'); await G.click('#m-name-ok'); await G.waitForSelector('#scr-lobby.on');
   await A.click('#btn-start');
   await A.waitForSelector('#scr-spin.on'); assert.strictEqual(await A.evaluate(() => document.getElementById('reveal').classList.contains('show')), false, 'Gieo quẻ còn kết quả cũ');
-  for (const p of [A, G]) await p.waitForSelector('#scr-game.on', { timeout: 10000 });
+  await shake(A);
+  for (const p of [A, G]) await p.waitForSelector('#scr-game.on', { timeout: 20000 });
   await wait(400);
   assert.deepStrictEqual(await view(A), clean, 'Phòng mới còn dữ liệu ván cũ: ' + JSON.stringify(await view(A)));
   console.log('  ✓ Phòng mới: bàn cờ trống');

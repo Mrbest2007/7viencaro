@@ -2,7 +2,7 @@
 'use strict';
 
 /* ================= Hằng số ================= */
-var VERSION = '1.0.1';
+var VERSION = '1.2.0';
 var N = 25, WIN = 7, CLOCK_MS = 180000, SPIN_MS = 3400, COUNT_MS = 3000, CELL = 30;
 var LEVELS = { de: 'Dễ', tb: 'Trung bình', kho: 'Khó' };
 var NAMES = ['Bánh Chưng', 'Bánh Tét', 'Mứt Dừa', 'Mứt Gừng', 'Mứt Sen', 'Củ Kiệu', 'Dưa Hành', 'Hạt Dưa', 'Câu Đối', 'Lồng Đèn', 'Pháo Hồng', 'Nồi Bánh', 'Cành Đào', 'Chè Kho', 'Giò Lụa', 'Bánh Phu Thê'];
@@ -129,9 +129,19 @@ var AI = (function () {
   return { pick: pick };
 })();
 
-/* ================= Âm thanh tự tạo ================= */
+/* ================= Âm thanh Tết tự tổng hợp (Web Audio) ================= */
+/* Nhật ký âm thanh: luôn ghi bằng console.debug (bật mức Verbose trong DevTools để xem);
+   thêm ?audiodebug=1 vào địa chỉ (hoặc localStorage bvn:audiodebug=1) để in bằng console.info + nhịp tim 5 giây/lần.
+   Xem nhanh bất cứ lúc nào: BVN_AUDIO.status() */
+var AUDIO_DEBUG = /[?&]audiodebug=1/.test(location.search) || ls.get('bvn:audiodebug') === '1';
+window.__audioLog = [];
+function dlog(tag) {
+  try { window.__audioLog.push(((performance.now() / 1000).toFixed(1)) + 's ' + tag); if (window.__audioLog.length > 7) window.__audioLog.shift(); } catch (e) { /* */ }
+  try { (AUDIO_DEBUG ? console.info : console.debug).call(console, '[BVN-audio] ' + tag, window.BVN_AUDIO ? window.BVN_AUDIO.status() : ''); } catch (e) { /* */ }
+}
 var Sfx = (function () {
-  var ctx = null, muted = ls.get('bvn:mute') === '1', keep = null;
+  var ctx = null, muted = ls.get('bvn:mute') === '1', keep = null, held = false, mediaGain = null, lastSched = 0, listeners = [];
+  var master = null, musicBus = null, sfxBus = null, noiseBuf = null;
   var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   // iPhone/iPad: phát một đoạn âm thanh im lặng để trình duyệt chuyển sang chế độ "phát nhạc",
   // nhờ vậy tiếng game vẫn kêu khi máy đang gạt nút im lặng.
@@ -148,49 +158,204 @@ var Sfx = (function () {
       keep = new Audio(URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })));
       keep.loop = true; keep.setAttribute('playsinline', '');
     }
-    if (on) { var pr = keep.play(); if (pr && pr.catch) pr.catch(function () { /* */ }); } else keep.pause();
+    if (on) { if (keep.paused) { var pr = keep.play(); if (pr && pr.catch) pr.catch(function () { /* */ }); } } else keep.pause();
+  }
+  function build() {
+    var C = window.AudioContext || window.webkitAudioContext; if (!C) return false;
+    ctx = new C();
+    ctx.onstatechange = function () { dlog('ctx → ' + ctx.state); if (ctx.state === 'running') ensureMusic(); listeners.forEach(function (f) { try { f(); } catch (e) { /* */ } }); };
+    var comp = ctx.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 6; comp.connect(ctx.destination);
+    master = ctx.createGain(); master.gain.value = muted ? 0 : 1; master.connect(comp);
+    musicBus = ctx.createGain(); musicBus.gain.value = 0.42; musicBus.connect(master);
+    sfxBus = ctx.createGain(); sfxBus.gain.value = 0.95; sfxBus.connect(master);
+    noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    var d = noiseBuf.getChannelData(0); for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    return true;
   }
   function ac() {
-    if (!ctx) { var C = window.AudioContext || window.webkitAudioContext; if (!C) return null; ctx = new C(); }
+    if (!ctx && !build()) return null;
     if (ctx.state !== 'running') { var r = ctx.resume(); if (r && r.catch) r.catch(function () { /* */ }); }
     keepAlive(!muted);
     return ctx;
   }
-  document.addEventListener('visibilitychange', function () {
-    if (document.hidden) keepAlive(false); else if (ctx && !muted) ac();
-  });
-  function tone(freq, dur, type, vol, when, slide) {
-    if (muted) return; var a = ac(); if (!a) return;
-    var t = a.currentTime + (when || 0), o = a.createOscillator(), g = a.createGain();
-    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t);
-    if (slide) o.frequency.exponentialRampToValueAtTime(slide, t + dur);
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol || 0.2, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); g.connect(a.destination); o.start(t); o.stop(t + dur + 0.05);
+
+  /* ---------- Nhạc cụ cơ bản ---------- */
+  function osc(bus, t, freq, dur, type, vol, o) {
+    o = o || {};
+    var s = ctx.createOscillator(), g = ctx.createGain(), att = o.attack || 0.006;
+    s.type = type; s.frequency.setValueAtTime(freq, t);
+    if (o.slide) s.frequency.exponentialRampToValueAtTime(o.slide, t + (o.slideT || dur));
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + att);
+    if (o.hold) g.gain.setValueAtTime(vol * 0.8, t + dur * o.hold);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    if (o.vib) { var l = ctx.createOscillator(), lg = ctx.createGain(); l.frequency.value = 5.6; lg.gain.setValueAtTime(0, t); lg.gain.linearRampToValueAtTime(freq * o.vib, t + dur * 0.6); l.connect(lg); lg.connect(s.frequency); l.start(t); l.stop(t + dur + 0.05); }
+    s.connect(g); g.connect(bus); s.start(t); s.stop(t + dur + 0.05);
   }
-  function noise(dur, vol, when, freq, q, type) {
-    if (muted) return; var a = ac(); if (!a) return;
-    var t = a.currentTime + (when || 0), len = Math.max(1, Math.floor(a.sampleRate * dur));
-    var buf = a.createBuffer(1, len, a.sampleRate), d = buf.getChannelData(0);
-    for (var i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
-    var s = a.createBufferSource(); s.buffer = buf;
-    var f = a.createBiquadFilter(); f.type = type || 'bandpass'; f.frequency.value = freq || 2000; f.Q.value = q || 1;
-    var g = a.createGain(); g.gain.value = vol || 0.3;
-    s.connect(f); f.connect(g); g.connect(a.destination); s.start(t);
+  function hiss(bus, t, dur, vol, freq, q, type, slide) {
+    var s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = noiseBuf; f.type = type || 'bandpass'; f.Q.value = q || 1; f.frequency.setValueAtTime(freq, t);
+    if (slide) f.frequency.exponentialRampToValueAtTime(slide, t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(bus); s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.02);
+  }
+  function drum(bus, t, f, vol, dur) { osc(bus, t, f * 1.9, dur || 0.28, 'sine', vol, { slide: f, slideT: 0.07, attack: 0.003 }); hiss(bus, t, 0.045, vol * 0.5, 900, 0.8, 'lowpass'); }
+  function wood(bus, t, f, vol) { osc(bus, t, f, 0.07, 'sine', vol, { attack: 0.002 }); hiss(bus, t, 0.025, vol * 1.1, f * 2.2, 6); }
+  function gong(bus, t, base, vol, dur) {
+    [[1, 1], [1.48, 0.6], [2.02, 0.5], [2.74, 0.32], [3.76, 0.2], [5.1, 0.12]].forEach(function (p, i) {
+      osc(bus, t, base * p[0], dur * (1 - i * 0.11), 'sine', vol * p[1], { attack: 0.008, slide: base * p[0] * 0.985 });
+      osc(bus, t, base * p[0] * 1.006, dur * 0.7 * (1 - i * 0.1), 'sine', vol * p[1] * 0.5);
+    });
+    hiss(bus, t, 0.5, vol * 0.7, 5200, 0.7, 'highpass');
+  }
+  function bell(bus, t, f, vol, dur) { osc(bus, t, f, dur, 'sine', vol); osc(bus, t, f * 2.76, dur * 0.45, 'sine', vol * 0.35); }
+
+  /* ---------- Nhạc nền Xuân: giai điệu ngũ cung (Đô Rê Mi Son La), tự sáng tác ---------- */
+  var BPM = 116, STEP = 60 / BPM / 2;
+  // Mỗi ô nhịp 8 móc đơn; số = nốt MIDI, 0 = nghỉ, -1 = ngân tiếp
+  var MELODY = [
+    [76, 79, 81, 79, 76, -1, 74, 76], [79, -1, 81, 84, 81, -1, 79, -1], [76, 74, 72, 74, 76, 79, 76, -1], [74, -1, -1, 76, 74, -1, 0, 0],
+    [76, 79, 81, 79, 76, -1, 74, 76], [79, 81, 84, 86, 84, -1, 81, -1], [79, 81, 79, 76, 74, 76, 79, 74], [72, -1, -1, -1, 72, 0, 0, 0],
+    [84, -1, 81, 84, 86, -1, 84, 81], [79, -1, 76, 79, 81, -1, -1, 0], [81, 84, 81, 79, 76, -1, 79, 81], [79, -1, 76, 74, 76, -1, -1, 0],
+    [72, 74, 76, 79, 76, -1, 74, 72], [74, 76, 79, 81, 79, -1, -1, 0], [84, 86, 88, 86, 84, 81, 79, 81], [84, -1, -1, -1, 84, 0, 0, 0]
+  ];
+  var ROOTS = [48, 45, 48, 43, 48, 45, 43, 48, 45, 48, 45, 48, 48, 43, 45, 48];
+  var PENTA = [0, 2, 4, 7, 9];
+  function hz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+  var timer = 0, nextT = 0, step = 0;
+  function playStep(i, t) {
+    var bar = Math.floor(i / 8) % MELODY.length, k = i % 8, m = MELODY[bar][k], round = Math.floor(i / (8 * MELODY.length));
+    if (m > 0) {
+      var len = 1; while (k + len < 8 && MELODY[bar][k + len] === -1) len++;
+      var f = hz(m), d = len * STEP;
+      // đàn tranh (gảy)
+      osc(musicBus, t, f, d + 0.35, 'triangle', 0.16, { attack: 0.004 });
+      osc(musicBus, t, f * 2, 0.16, 'sine', 0.05);
+      hiss(musicBus, t, 0.018, 0.05, f * 4, 3);
+      // sáo trúc đệm ở lượt chẵn và các nốt ngân
+      if (len > 1 || round % 2 === 1) osc(musicBus, t + 0.01, f, d * 0.98, 'sine', 0.085, { attack: 0.05, hold: 0.7, vib: 0.012 });
+    }
+    var root = ROOTS[bar];
+    if (k === 0 || k === 4) osc(musicBus, t, hz(root), STEP * 2.4, 'triangle', 0.2);
+    if (k === 2 || k === 6) osc(musicBus, t, hz(root + 7), STEP * 1.5, 'triangle', 0.12);
+    if (k % 2 === 1) osc(musicBus, t, hz(root + 24 + PENTA[(bar + k) % 3 === 0 ? 3 : 0]), 0.22, 'triangle', 0.045);
+    // trống, mõ, chũm chọe
+    if (k === 0) drum(musicBus, t, 82, 0.3);
+    if (k === 4) drum(musicBus, t, 96, 0.2, 0.2);
+    if (bar % 4 === 3 && (k === 5 || k === 6 || k === 7)) drum(musicBus, t, 120, 0.13 + (k - 5) * 0.05, 0.14);
+    if (k === 2 || k === 6) wood(musicBus, t, 980, 0.07);
+    if (k % 2 === 1) hiss(musicBus, t, 0.035, 0.035, 7500, 1, 'highpass');
+    if (bar % 4 === 0 && k === 0) hiss(musicBus, t, 0.55, 0.07, 6000, 0.8, 'highpass');
+  }
+  function schedule() {
+    if (ctx && ctx.state !== 'running') { var rr = ctx.resume(); if (rr && rr.catch) rr.catch(function () { /* */ }); }
+    if (!ctx || ctx.state !== 'running') return;
+    lastSched = performance.now();
+    if (nextT < ctx.currentTime) nextT = ctx.currentTime + 0.08;
+    while (nextT < ctx.currentTime + 0.3) { playStep(step, nextT); step++; nextT += STEP; }
+  }
+  function startMusic() { if (timer || muted || held || !ctx || document.hidden) return; nextT = 0; lastSched = performance.now(); timer = setInterval(schedule, 60); dlog('BGM start'); }
+  function stopMusic() { if (timer) dlog('BGM stop'); clearInterval(timer); timer = 0; }
+  // Một cổng duy nhất để "đảm bảo nhạc nền đang chạy": tạo/resume AudioContext trước, rồi mới lên lịch nốt.
+  // Gọi từ mọi cử chỉ, đổi màn, đổi tab, sự kiện statechange và đồng hồ giám sát.
+  function ensureMusic() {
+    if (muted || held || document.hidden) return;
+    if (!ac()) return;
+    if (!timer) startMusic();
+    else if (ctx.state === 'running' && performance.now() - lastSched > 1500) { dlog('BGM stalled → restart'); stopMusic(); startMusic(); }
+  }
+  function duck(sec) {
+    var t = ctx.currentTime, g = musicBus.gain;
+    g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(0.12, t + 0.15);
+    g.setValueAtTime(0.12, t + sec); g.linearRampToValueAtTime(0.42, t + sec + 0.8);
+  }
+  document.addEventListener('visibilitychange', function () {
+    dlog('tab ' + (document.hidden ? 'hidden' : 'visible'));
+    if (document.hidden) { stopMusic(); keepAlive(false); } else ensureMusic();
+  });
+
+  function fx(fn) { if (muted || !ac()) return; fn(ctx.currentTime + 0.01); }
+  function crackers(t, dur) {
+    for (var x = 0; x < dur; x += 0.035 + Math.random() * 0.06) {
+      hiss(sfxBus, t + x, 0.025 + Math.random() * 0.04, 0.28 + Math.random() * 0.5, 1400 + Math.random() * 3800, 0.8);
+      if (Math.random() < 0.16) drum(sfxBus, t + x, 70 + Math.random() * 40, 0.3, 0.14);
+    }
   }
   return {
     isMuted: function () { return muted; },
-    toggle: function () { muted = !muted; ls.set('bvn:mute', muted ? '1' : '0'); if (muted) keepAlive(false); else ac(); return muted; },
-    unlock: function () { if (!muted) ac(); },
-    chime: function () { tone(988, 0.2, 'sine', 0.25); tone(1318, 0.3, 'sine', 0.22, 0.1); tone(1760, 0.45, 'sine', 0.14, 0.2); },
-    select: function () { tone(1400, 0.06, 'triangle', 0.14); },
-    place: function () { noise(0.05, 0.5, 0, 2500, 1.2); tone(520, 0.09, 'triangle', 0.18, 0, 260); },
-    rattle: function (ms) { var n = Math.floor(ms / 110); for (var i = 0; i < n; i++) noise(0.04, 0.35, i * 0.11 + Math.random() * 0.04, 1800 + Math.random() * 900, 4); },
-    drop: function () { noise(0.08, 0.5, 0, 1200, 2); tone(300, 0.15, 'triangle', 0.15, 0.02, 180); },
-    ting: function () { tone(1318, 0.5, 'sine', 0.18); tone(1760, 0.7, 'sine', 0.14, 0.12); tone(2637, 0.6, 'sine', 0.06, 0.24); },
-    boom: function () { noise(0.5, 0.6, 0, 600, 0.7, 'lowpass'); for (var i = 0; i < 8; i++) noise(0.03, 0.25, 0.15 + i * 0.05 + Math.random() * 0.05, 4000, 2); },
-    clap: function () { for (var i = 0; i < 4; i++) noise(0.06, 0.45, i * 0.13 + Math.random() * 0.03, 1500, 1.5); },
-    beep: function (go) { tone(go ? 990 : 660, go ? 0.3 : 0.14, 'square', 0.07); },
-    lose: function () { tone(520, 0.25, 'triangle', 0.15, 0, 440); tone(440, 0.4, 'triangle', 0.15, 0.25, 330); }
+    holdMusic: function (h) { held = !!h; dlog('hold procedural BGM = ' + held); if (held) stopMusic(); else this.revive(); },
+    ensure: function () { ensureMusic(); },
+    graph: function () { return ac() ? { ctx: ctx, master: master } : null; },
+    ctxState: function () { return ctx ? ctx.state : 'none'; },
+    onChange: function (f) { listeners.push(f); },
+    debug: function () { return { muted: muted, held: held, ctx: ctx ? ctx.state : 'none', timer: !!timer, sinceSched: lastSched ? Math.round(performance.now() - lastSched) : null, step: step, hidden: document.hidden }; },
+    // Đưa một thẻ <audio> vào cùng đồ thị âm thanh với nhạc/tiếng game (một ngữ cảnh duy nhất, không giành quyền phát tiếng)
+    mediaOut: function (el) {
+      if (!ac()) return null;
+      try {
+        if (!mediaGain) {
+          var src = ctx.createMediaElementSource(el);
+          mediaGain = ctx.createGain(); mediaGain.gain.value = 0;
+          src.connect(mediaGain); mediaGain.connect(master);
+        }
+      } catch (e) { return null; }
+      return mediaGain;
+    },
+    revive: function () { if (muted || held || !ac()) return; master.gain.value = 1; ensureMusic(); },
+    isPlaying: function () { return !!timer; },
+    toggle: function () {
+      muted = !muted; ls.set('bvn:mute', muted ? '1' : '0'); dlog('mute = ' + muted);
+      if (muted) { stopMusic(); keepAlive(false); if (master) master.gain.value = 0; }
+      else if (ac()) { master.gain.value = 1; startMusic(); }
+      return muted;
+    },
+    unlock: function () { ensureMusic(); },
+    click: function () { fx(function (t) { wood(sfxBus, t, 1250, 0.16); bell(sfxBus, t + 0.035, 1568, 0.09, 0.16); }); },
+    chime: function () { fx(function (t) { [1047, 1319, 1568, 2093].forEach(function (f, i) { bell(sfxBus, t + i * 0.08, f, 0.14, 0.5); }); }); },
+    select: function () { fx(function (t) { wood(sfxBus, t, 1500, 0.16); }); },
+    // Đặt quân: tiếng lật bao lì xì + trống nhỏ
+    place: function (sym) {
+      fx(function (t) {
+        hiss(sfxBus, t, 0.13, 0.4, 900, 1.1, 'bandpass', 4200);
+        drum(sfxBus, t + 0.09, sym === 2 ? 128 : 165, 0.5, 0.2);
+        wood(sfxBus, t + 0.17, sym === 2 ? 900 : 1180, 0.14);
+        bell(sfxBus, t + 0.1, sym === 2 ? 1319 : 1760, 0.06, 0.25);
+      });
+    },
+    // Xóc thẻ tre lạch cạch
+    rattle: function (ms) {
+      fx(function (t) {
+        duck(ms / 1000 + 1.8);
+        for (var x = 0; x < ms / 1000; x += 0.13) {
+          for (var j = 0; j < 4; j++) { var w = t + x + j * 0.022 + Math.random() * 0.018; wood(sfxBus, w, 750 + Math.random() * 1500, 0.1 + Math.random() * 0.16); }
+          hiss(sfxBus, t + x, 0.08, 0.16, 2300, 1.5);
+        }
+      });
+    },
+    drop: function () { fx(function (t) { hiss(sfxBus, t, 0.7, 0.22, 400, 1.4, 'bandpass', 3600); osc(sfxBus, t, 330, 0.75, 'triangle', 0.1, { slide: 1320 }); wood(sfxBus, t, 640, 0.25); }); },
+    // Chiêng ngân khi mở lá thăm
+    reveal: function (big) {
+      fx(function (t) {
+        duck(big ? 3 : 2);
+        gong(sfxBus, t, big ? 196 : 247, 0.24, big ? 3 : 2.2);
+        [1319, 1568, 1760, 2093, 2637, 3136].forEach(function (f, i) { bell(sfxBus, t + 0.06 + i * 0.075, f, 0.09, 0.9); });
+        if (big) { drum(sfxBus, t, 70, 0.7, 0.5); crackers(t + 0.5, 1.4); }
+      });
+    },
+    ting: function () { fx(function (t) { bell(sfxBus, t, 1760, 0.16, 0.7); bell(sfxBus, t + 0.12, 2349, 0.1, 0.7); }); },
+    // Thắng ván: pháo nổ + trống + chiêng
+    victory: function () {
+      fx(function (t) {
+        duck(5);
+        crackers(t, 3.2);
+        [0, 0.22, 0.44, 0.55, 0.66, 0.88, 1.1, 1.32, 1.43, 1.54, 1.76].forEach(function (x) { drum(sfxBus, t + x, 90, 0.6, 0.26); });
+        gong(sfxBus, t + 0.1, 196, 0.2, 2.4); gong(sfxBus, t + 1.98, 262, 0.26, 3);
+        [72, 76, 79, 84, 88].forEach(function (m, i) { osc(sfxBus, t + 1.98 + i * 0.11, hz(m), 0.8, 'triangle', 0.16); });
+      });
+    },
+    boom: function () { fx(function (t) { drum(sfxBus, t, 58, 0.55, 0.45); hiss(sfxBus, t, 0.5, 0.35, 700, 0.7, 'lowpass'); crackers(t + 0.15, 0.55); }); },
+    clap: function () { fx(function (t) { for (var i = 0; i < 4; i++) hiss(sfxBus, t + i * 0.13 + Math.random() * 0.03, 0.07, 0.5, 1500, 1.5); }); },
+    beep: function (go) { fx(function (t) { drum(sfxBus, t, go ? 85 : 130, 0.55, go ? 0.45 : 0.2); if (go) gong(sfxBus, t, 330, 0.12, 1.2); else wood(sfxBus, t, 1100, 0.16); }); },
+    lose: function () { fx(function (t) { duck(1.4); osc(sfxBus, t, 523, 0.3, 'triangle', 0.18, { slide: 440 }); osc(sfxBus, t + 0.28, 392, 0.55, 'triangle', 0.18, { slide: 294 }); drum(sfxBus, t + 0.28, 70, 0.35, 0.4); }); }
   };
 })();
 
@@ -198,18 +363,19 @@ var Sfx = (function () {
 var Fx = (function () {
   var cv = $('#fx'), ctx = cv.getContext('2d'), W = 0, H = 0, dpr = 1;
   var petals = [], parts = [], icons = [], last = 0, zoneFn = null;
+  var sky = $('#sky'), skyCtx = sky.getContext('2d'), front = ctx, nextAmbient = 1500;
   var clap = window.Path2D ? new Path2D('M7 11V6a1.5 1.5 0 0 1 3 0v4M10 10V4.5a1.5 1.5 0 0 1 3 0V10M13 10V5.5a1.5 1.5 0 0 1 3 0V12M16 9.5a1.5 1.5 0 0 1 3 0V14a6 6 0 0 1-6 6h-1a6 6 0 0 1-5-2.7L4.3 13a1.5 1.5 0 0 1 2.4-1.8L8 13') : null;
   function rnd(a, b) { return a + Math.random() * (b - a); }
   function resize() {
     dpr = Math.min(2, window.devicePixelRatio || 1); W = innerWidth; H = innerHeight;
-    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
-    var want = Math.max(14, Math.min(46, Math.round(W * H / 14000)));
+    cv.width = sky.width = Math.round(W * dpr); cv.height = sky.height = Math.round(H * dpr);
+    var want = Math.max(10, Math.min(28, Math.round(W * H / 26000)));
     while (petals.length < want) petals.push(newPetal(true));
     petals.length = want;
   }
   function newPetal(any) {
     return { x: rnd(-40, W), y: any ? rnd(-20, H) : -20, s: rnd(5, 10), mai: Math.random() < 0.5, whole: Math.random() < 0.3,
-      rot: rnd(0, 6.28), vr: rnd(-0.04, 0.04), vy: rnd(0.45, 1.1), drift: rnd(0.5, 1.3), ph: rnd(0, 6.28) };
+      rot: rnd(0, 6.28), vr: rnd(-0.04, 0.04), vy: rnd(0.3, 0.75), drift: rnd(0.35, 0.95), ph: rnd(0, 6.28) };
   }
   function inZone(x, y, zs) {
     for (var i = 0; i < zs.length; i++) { var z = zs[i]; if (x > z.left && x < z.right && y > z.top && y < z.bottom) return true; }
@@ -217,7 +383,7 @@ var Fx = (function () {
   }
   function drawPetal(p) {
     var s = p.s;
-    ctx.fillStyle = p.mai ? '#FFD23F' : '#FFB3C8'; ctx.strokeStyle = p.mai ? '#E89A00' : '#F2789C'; ctx.lineWidth = 0.8;
+    ctx.fillStyle = p.mai ? '#FFD92E' : '#FF79BC'; ctx.strokeStyle = p.mai ? '#E89A00' : '#D9368C'; ctx.lineWidth = 0.8;
     var one = function (q) { ctx.beginPath(); ctx.moveTo(0, 0); ctx.bezierCurveTo(q * 0.9, -q * 0.4, q * 0.7, -q * 1.3, 0, -q * 1.5); ctx.bezierCurveTo(-q * 0.7, -q * 1.3, -q * 0.9, -q * 0.4, 0, 0); ctx.fill(); ctx.stroke(); };
     if (p.whole) {
       for (var i = 0; i < 5; i++) { one(s * 0.6); ctx.rotate(1.2566); }
@@ -244,8 +410,16 @@ var Fx = (function () {
       ctx.scale(1, Math.max(0.3, Math.abs(Math.cos(ts / 800 + p.ph))));
       drawPetal(p); ctx.restore();
     }
+    skyCtx.setTransform(dpr, 0, 0, dpr, 0, 0); skyCtx.clearRect(0, 0, W, H);
+    // pháo hoa nhẹ trên nền trời ở sảnh và phòng chờ
+    if (!reduceMotion && ts > nextAmbient) {
+      nextAmbient = ts + rnd(1600, 3200);
+      if (current === 'home' || current === 'lobby' || current === 'spin') burst(rnd(W * 0.08, W * 0.92), rnd(H * 0.08, H * 0.42), 34, 0.72, true);
+    }
     parts = parts.filter(function (q) { return q.age < q.life; });
     parts.forEach(function (q) {
+      if (q.wait > 0) { q.wait -= dt; return; }
+      ctx = q.bg ? skyCtx : front;
       var a = 1 - q.age / q.life;
       if (q.t === 'flash') {
         ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = 1;
@@ -264,8 +438,9 @@ var Fx = (function () {
         ctx.fillStyle = q.c; ctx.fillRect(-q.w / 2, -q.h / 2, q.w, q.h); ctx.restore();
       }
       q.age += dt;
+      ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
     });
-    ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+    ctx = front; ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
     icons = icons.filter(function (i2) { return i2.age < i2.life; });
     icons.forEach(function (ic) {
       ic.age += dt; ic.y += ic.vy * dt;
@@ -280,18 +455,26 @@ var Fx = (function () {
       ctx.restore();
     });
   }
+  function burst(x, y, n, k, bg, wait) {
+    var sets = [['#FFD54A', '#FFF3B0'], ['#FF4D6D', '#FFC2D1'], ['#FF9F1C', '#FFE08A'], ['#FF8FB1', '#FFFFFF'], ['#7CF2A0', '#FFF3B0']];
+    var c = sets[Math.floor(Math.random() * sets.length)], w = wait || 0;
+    for (var i = 0; i < n; i++) {
+      var an = (i / n) * 6.283 + rnd(-0.07, 0.07), sp = (i % 3 === 0 ? rnd(1, 2.2) : rnd(2.8, 4.4)) * k;
+      parts.push({ t: 'spark', bg: bg, wait: w, x: x, y: y, vx: Math.cos(an) * sp, vy: Math.sin(an) * sp, life: rnd(55, 90), age: 0, c: c[i % 2], r: rnd(1.5, 2.7) * Math.min(1.1, k) });
+    }
+    parts.push({ t: 'flash', bg: bg, wait: w, x: x, y: y, life: 16, age: 0 });
+  }
   addEventListener('resize', resize); resize(); requestAnimationFrame(frame);
   return {
     setZones: function (fn) { zoneFn = fn; },
     firework: function (x, y) {
       if (reduceMotion) return;
-      x = x == null ? rnd(W * 0.2, W * 0.8) : x; y = y == null ? rnd(H * 0.15, H * 0.45) : y;
-      var cols = ['#FFD54A', '#FF4D6D', '#FFFFFF', '#FF9F1C', '#FF8FB1'];
-      for (var i = 0; i < 52; i++) {
-        var an = (i / 52) * 6.283 + rnd(-0.05, 0.05), sp = rnd(1.8, 4.4);
-        parts.push({ t: 'spark', x: x, y: y, vx: Math.cos(an) * sp, vy: Math.sin(an) * sp, life: rnd(55, 85), age: 0, c: cols[i % 5], r: rnd(1.6, 2.8) });
-      }
-      parts.push({ t: 'flash', x: x, y: y, life: 16, age: 0 });
+      burst(x == null ? rnd(W * 0.2, W * 0.8) : x, y == null ? rnd(H * 0.15, H * 0.45) : y, 56, 1, false);
+    },
+    // chùm pháo hoa nối tiếp nhau
+    festival: function (n) {
+      if (reduceMotion) return;
+      for (var i = 0; i < n; i++) burst(rnd(W * 0.12, W * 0.88), rnd(H * 0.1, H * 0.55), 54, rnd(0.85, 1.25), false, i * 17 + rnd(0, 8));
     },
     claps: function () {
       if (reduceMotion) return;
@@ -311,7 +494,10 @@ var current = 'home';
 function show(name) {
   if (current === name) return;
   current = name;
+  document.body.classList.toggle('in-game', name === 'game');
+  document.body.classList.toggle('at-home', name === 'home');
   Object.keys(screens).forEach(function (k) { screens[k].classList.toggle('on', k === name); });
+  if (typeof audioPump === 'function') audioPump('screen → ' + name);
   if (name === 'game') requestAnimationFrame(function () { View.reset(false); });
 }
 function toast(msg, ms, key) {
@@ -336,33 +522,505 @@ Fx.setZones(function () {
   return [];
 });
 
-// Ngọc Tết quanh linh vật
+/* ================= Trang trí Tết: bao lì xì, cây mai, cây đào, rồng, đèn lồng ================= */
 (function () {
-  var cols = [['#FFC2C2', '#FF2D3D', '#A3001A', '#FF4D5E'], ['#FFE0B8', '#FF8A1F', '#B84E00', '#FF9F40'], ['#FFF6C0', '#FFC81A', '#B87A00', '#FFD84A'], ['#FFE3EC', '#FF8FB1', '#C23B6C', '#FF9DBB'], ['#C9F7DC', '#25C474', '#0E7A43', '#4CE39A'], ['#CDEFFF', '#2FA8F0', '#0B5E9A', '#5CC2FF'], ['#EADBFF', '#A066F0', '#5B2AA8', '#B98AFF']];
-  $('#gems').innerHTML = cols.map(function (c, i) {
-    var a = (200 + i * (140 / 6)) * Math.PI / 180;
-    var x = 118 * Math.cos(a) - 16, y = 135 + 118 * Math.sin(a) - 16;
-    return '<svg class="gem" viewBox="0 0 40 40" style="left:calc(50% + ' + x.toFixed(1) + 'px);top:' + y.toFixed(1) + 'px;animation-delay:' + (i * 0.2) + 's;filter:drop-shadow(0 0 7px ' + c[3] + ')">' +
-      '<polygon points="10,5 30,5 38,15 20,37 2,15" fill="' + c[1] + '" stroke="' + c[2] + '" stroke-width="1.6" stroke-linejoin="round"/>' +
-      '<polygon points="10,5 30,5 26,15 14,15" fill="' + c[0] + '"/><polygon points="2,15 14,15 20,37" fill="' + c[2] + '" opacity=".5"/>' +
-      '<polygon points="26,15 38,15 20,37" fill="' + c[2] + '" opacity=".25"/><path d="M12 9 l2 -3 l2 3 l-2 3 z" fill="#fff"/></svg>';
+  var seed = 7;
+  function rnd(a, b) { seed = (seed * 16807) % 2147483647; return a + (seed / 2147483647) * (b - a); }
+  function f(n) { return n.toFixed(1); }
+
+  // Bảy bao lì xì xếp vòng cung trên đầu linh vật
+  var coin = '<circle cx="19" cy="31" r="9" fill="url(#g-gold)" stroke="#9A5E0C"/><circle cx="19" cy="31" r="6.4" fill="none" stroke="#B86A00" stroke-width=".8"/><rect x="16" y="28" width="6" height="6" fill="#B3100E" stroke="#9A5E0C" stroke-width=".8"/>';
+  var mai = '<use href="#s-mai" x="8" y="20" width="22" height="22"/>';
+  function word(w) { return '<circle cx="19" cy="31" r="12.5" fill="url(#g-gold)" stroke="#FFF6CF"/><text x="19" y="34.6" text-anchor="middle" font-family="Baloo 2, system-ui, sans-serif" font-weight="800" font-size="10.5" fill="#A80E10">' + w + '</text>'; }
+  var motifs = [coin, mai, word('Phúc'), word('Lộc'), word('Thọ'), mai, coin];
+  $('#gems').innerHTML = motifs.map(function (m, i) {
+    var deg = 200 + i * (140 / 6), a = deg * Math.PI / 180;
+    var x = 124 * Math.cos(a) - 19, y = 108 + 82 * Math.sin(a) - 27;
+    return '<div class="gem" style="left:calc(50% + ' + f(x) + 'px);top:' + f(y) + 'px;--r:' + f((deg - 270) * 0.42) + 'deg;animation-delay:' + f(-(i % 2) * 0.52) + 's">' +
+      '<svg viewBox="0 0 38 54"><rect x="1.5" y="1.5" width="35" height="51" rx="5" fill="url(#g-lx-b)" stroke="url(#g-gold)" stroke-width="2.4"/>' +
+      '<path d="M2.5 9 Q19 24 35.500 9" fill="none" stroke="url(#g-gold)" stroke-width="1.8"/><rect x="5" y="44.500" width="28" height="3" rx="1.5" fill="url(#g-gold)" opacity=".85"/>' + m + '</svg><i></i></div>';
   }).join('');
+
+})();
+
+/* ================= Mây Tết nhiều lớp (trôi bằng transform) ================= */
+(function () {
+  function cloud(x, y, k, fill) {
+    return "<g transform='translate(" + x + ' ' + y + ') scale(' + k + ")'><path d='M6 40C-4 38-3 24 9 24C7 12 23 7 30 16C32 0 60-3 66 14C76 5 94 12 90 25C104 23 108 40 94 41C80 43 24 43 6 40Z' fill='" + fill + "'/>" +
+      "<path d='M30 30C20 31 19 17 30 17C39 17 40 28 32 27M66 28C54 30 51 11 66 12C79 13 79 28 68 26C62 25 63 19 68 20M-26 47H74M20 54H128' fill='none'/></g>";
+  }
+  function tile(w, h, list, fill, alpha) {
+    var s = "<svg xmlns='http://www.w3.org/2000/svg' width='" + w + "' height='" + h + "' viewBox='0 0 " + w + ' ' + h + "' stroke='#FFE08A' opacity='" + alpha + "' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>" +
+      list.map(function (c) { return cloud(c[0], c[1], c[2], fill); }).join('') + '</svg>';
+    return 'url("data:image/svg+xml,' + encodeURIComponent(s) + '")';
+  }
+  $('.cloud-far i').style.backgroundImage = tile(340, 250, [[40, 30, 0.55], [215, 150, 0.45]], 'none', 0.13);
+  $('.cloud-mid i').style.backgroundImage = tile(560, 390, [[50, 70, 0.95], [340, 255, 0.8]], 'rgba(255,196,80,.22)', 0.17);
+  $('.cloud-near i').style.backgroundImage = tile(880, 620, [[90, 190, 1.55], [560, 450, 1.3]], 'rgba(255,214,110,.3)', 0.2);
+})();
+
+/* ================= Cành mai và cành đào ================= */
+(function () {
+  var seed = 1;
+  function rnd(a, b) { seed = (seed * 16807) % 2147483647; return a + (seed / 2147483647) * (b - a); }
+  function f(n) { return n.toFixed(1); }
+  function bez(p, t) { var u = 1 - t; return [0, 1].map(function (i) { return u * u * u * p[0][i] + 3 * u * u * t * p[1][i] + 3 * u * t * t * p[2][i] + t * t * t * p[3][i]; }); }
+  // Cành gỗ thon dần, viền sáng phía trên, vài mắt gỗ
+  function limb(p, w0, w1, peach) {
+    var L = [], R = [], hi = [], knots = '';
+    for (var i = 0; i <= 26; i++) {
+      var t = i / 26, a = bez(p, t), b = bez(p, Math.min(1, t + 0.01)), c = bez(p, Math.max(0, t - 0.01));
+      var dx = b[0] - c[0], dy = b[1] - c[1], d = Math.hypot(dx, dy) || 1, nx = -dy / d, ny = dx / d;
+      var w = (w0 + (w1 - w0) * t) / 2 * (1 + 0.1 * Math.sin(t * 23));
+      L.push(f(a[0] + nx * w) + ' ' + f(a[1] + ny * w)); R.unshift(f(a[0] - nx * w) + ' ' + f(a[1] - ny * w));
+      hi.push(f(a[0] - nx * w * 0.45) + ' ' + f(a[1] - ny * w * 0.45));
+      if (w0 > 8 && i % 7 === 4) knots += '<ellipse cx="' + f(a[0] + nx * w * 0.2) + '" cy="' + f(a[1] + ny * w * 0.2) + '" rx="' + f(w * 0.5) + '" ry="' + f(w * 0.26) + '" transform="rotate(' + f(Math.atan2(dy, dx) * 180 / Math.PI) + ' ' + f(a[0]) + ' ' + f(a[1]) + ')" fill="#2E1408" opacity=".45"/>';
+    }
+    return '<path d="M' + L.join('L') + 'L' + R.join('L') + 'Z" fill="url(#g-wood' + (peach ? 'p' : 'm') + ')" stroke="#3A190A" stroke-width="1" stroke-linejoin="round"/>' +
+      '<path d="M' + hi.join('L') + '" fill="none" stroke="#E3A26B" stroke-width="' + f(Math.max(0.7, w0 * 0.11)) + '" stroke-linecap="round" opacity=".65"/>' + knots;
+  }
+  function flower(x, y, s, peach) {
+    var tilt = rnd(0, 1), sq = tilt < 0.3 ? rnd(0.62, 0.78) : 1;
+    return '<g transform="translate(' + f(x) + ' ' + f(y) + ') rotate(' + f(rnd(-40, 40)) + ') scale(1 ' + f(sq) + ') rotate(' + f(rnd(0, 72)) + ')"><use href="#' + (peach ? 'b-dao' : 'b-mai') + '" x="' + f(-s / 2) + '" y="' + f(-s / 2) + '" width="' + f(s) + '" height="' + f(s) + '"/></g>';
+  }
+  function bud(x, y, s, ang, peach) {
+    return '<g transform="translate(' + f(x) + ' ' + f(y) + ') rotate(' + f(ang) + ') scale(' + f(s / 20) + ')"><path d="M0 8Q1 3 0 0" stroke="#5E7A1E" stroke-width="2" fill="none"/>' +
+      '<path d="M0 2C-9 0-8-13 0-17C8-13 9 0 0 2Z" fill="url(#g-' + (peach ? 'bdao' : 'bmai') + ')" stroke="' + (peach ? '#A01863' : '#C67C00') + '" stroke-width="1"/>' +
+      '<path d="M0 3C-6 3-8-3-7-7C-4-3-2-2 0-5C2-2 4-3 7-7C8-3 6 3 0 3Z" fill="' + (peach ? '#7C3A22' : '#6F9A25') + '"/></g>';
+  }
+  function leaf(x, y, s, ang, peach) {
+    return '<g transform="translate(' + f(x) + ' ' + f(y) + ') rotate(' + f(ang) + ') scale(' + f(s / 20) + ')"><path d="M0 0C5-7 15-8 22 0C15 7 5 6 0 0Z" fill="' + (peach ? '#6FA83C' : '#8DBA2E') + '" stroke="#436B16" stroke-width=".9"/><path d="M1 0H18" stroke="#DCEFA0" stroke-width=".8"/></g>';
+  }
+  function bloomOn(p, from, to, n, s0, s1, spread, peach) {
+    var out = '';
+    for (var i = 0; i < n; i++) {
+      var t = from + (to - from) * ((i + rnd(0.1, 0.9)) / n), a = bez(p, t), side = i % 2 ? 1 : -1;
+      var ox = rnd(-spread, spread) * 0.7, oy = side * rnd(spread * 0.25, spread);
+      var x = a[0] + ox, y = a[1] + oy, ang = Math.atan2(ox, -oy) * 180 / Math.PI;
+      out += '<path d="M' + f(a[0]) + ' ' + f(a[1]) + 'Q' + f(a[0] + ox * 0.3) + ' ' + f(a[1] + oy * 0.7) + ' ' + f(x) + ' ' + f(y) + '" fill="none" stroke="#4C2410" stroke-width="1.8" stroke-linecap="round"/>';
+      var k = rnd(0, 1);
+      if (k < 0.2) out += bud(x, y, rnd(13, 19), ang, peach);
+      else { if (k > 0.78) out += leaf(x, y, rnd(13, 19), ang - 90 + rnd(-50, 50), peach); out += flower(x, y, rnd(s0, s1), peach); }
+    }
+    var tip = bez(p, 1);
+    return out + (to >= 1 ? bud(tip[0], tip[1], 17, 65 + rnd(-20, 20), peach) : '');
+  }
+  function spray(el, peach) {
+    seed = peach ? 5303 : 1877;
+    var main = [[-24, 372], [60, 300], [96, 196], [250, 176]], low = [[56, 292], [130, 296], [190, 262], [300, 288]];
+    var up = [[78, 252], [62, 190], [118, 130], [104, 62]], tip = [[198, 182], [262, 168], [300, 112], [372, 112]], twig = [[150, 192], [172, 150], [214, 128], [226, 90]];
+    var base = limb(low, 11, 2, peach) + limb(up, 12, 2, peach) + limb(main, 30, 7, peach) +
+      bloomOn(low, 0.3, 1, 7, 27, 40, 22, peach) + bloomOn(up, 0.3, 1, 7, 25, 38, 22, peach) + bloomOn(main, 0.3, 0.78, 5, 30, 46, 24, peach);
+    var front = limb(twig, 7, 1.5, peach) + limb(tip, 9, 1.8, peach) + bloomOn(twig, 0.25, 1, 5, 24, 36, 20, peach) + bloomOn(tip, 0.1, 1, 8, 26, 42, 23, peach) +
+      flower(204, 186, 52, peach) + flower(92, 214, 46, peach);
+    el.innerHTML = '<svg viewBox="0 0 400 360">' + base + '</svg><svg class="tip" viewBox="0 0 400 360">' + front + '</svg>';
+  }
+  spray($('.spray.mai'), false); spray($('.spray.dao'), true);
+})();
+
+/* ================= Rồng vàng (vẽ trên canvas, uốn lượn theo thời gian) ================= */
+(function () {
+  var cv = $('#dragon'), g = cv.getContext('2d'), W = 440, H = 210, TAU = Math.PI * 2;
+  var CTRL = [[112, 80], [150, 46], [208, 36], [250, 70], [266, 118], [310, 140], [352, 116], [368, 86], [398, 82], [412, 100]];
+  var N = 96, YOFF = 20;
+  function catmull(u) {
+    var n = CTRL.length - 1, i = Math.min(n - 1, Math.floor(u * n)), t = u * n - i;
+    var p0 = CTRL[Math.max(0, i - 1)], p1 = CTRL[i], p2 = CTRL[i + 1], p3 = CTRL[Math.min(n, i + 2)];
+    return [0, 1].map(function (k) { return 0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t * t + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t * t * t); });
+  }
+  var REST = []; for (var i = 0; i <= N; i++) REST.push(catmull(i / N));
+  function radius(u) { return u < 0.3 ? 18 + 4 * Math.sin(u / 0.3 * Math.PI / 2) : 3.5 + 18.5 * Math.pow(1 - (u - 0.3) / 0.7, 0.85); }
+  var S_ = [];  // xương sống ở khung hình hiện tại
+  // Sóng chạy dọc thân: mỗi đốt i lệch pha theo i (sin(t·ω − i·k)), biên độ tăng dần về phía đuôi
+  var REST_ANG = Math.atan2(REST[8][1] - REST[0][1], REST[8][0] - REST[0][0]);
+  function wp(i, t) {
+    var p = REST[i], u = i / N, ph = t * 1.6 - u * 7.5, A = 3 + 8 * Math.pow(u, 0.85);
+    return [p[0] + Math.cos(ph) * 2.6 * u, p[1] + Math.sin(ph) * A + Math.sin(t * 0.8 - u * 3.2) * 1.8 * (1 - u)];
+  }
+  function slopeAt(t) { var a = wp(0, t), b = wp(8, t); return Math.atan2(b[1] - a[1], b[0] - a[0]) - REST_ANG; }
+  function pose(t) {
+    var pts = REST.map(function (p, i) { return wp(i, t); });
+    S_ = pts.map(function (p, i) {
+      var a = pts[Math.max(0, i - 1)], b = pts[Math.min(N, i + 1)], dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1;
+      return { x: p[0], y: p[1], tx: dx / d, ty: dy / d, nx: dy / d, ny: -dx / d, r: radius(i / N) };   // n = phía lưng
+    });
+  }
+  function at(i, k) { var s = S_[i]; return [s.x + s.nx * s.r * k, s.y + s.ny * s.r * k]; }
+  function grad(c, x0, y0, x1, y1, stops) { var gr = c.createLinearGradient(x0, y0, x1, y1); stops.forEach(function (s) { gr.addColorStop(s[0], s[1]); }); return gr; }
+  function shape(c, d, fill, line, lw) { var p = new Path2D(d); if (fill) { c.fillStyle = fill; c.fill(p); } if (line) { c.strokeStyle = line; c.lineWidth = lw || 1; c.stroke(p); } }
+  // ngọn lửa/bờm: gốc (x,y), hướng ang, dài len, rộng w, độ cong bend
+  function flame(c, x, y, ang, len, w, bend, c0, c1) {
+    c.save(); c.translate(x, y); c.rotate(ang);
+    c.beginPath(); c.moveTo(0, -w / 2);
+    c.bezierCurveTo(len * 0.35, -w * 0.85, len * 0.62, -w * 0.1 + bend * 0.2, len, bend);
+    c.bezierCurveTo(len * 0.66, bend * 0.4 + w * 0.18, len * 0.35, w * 0.7, 0, w / 2); c.closePath();
+    c.fillStyle = grad(c, 0, 0, len, bend, [[0, c0], [1, c1]]); c.fill(); c.strokeStyle = 'rgba(140,56,0,.85)'; c.lineWidth = 0.8; c.stroke();
+    c.beginPath(); c.moveTo(2, 0); c.quadraticCurveTo(len * 0.45, -w * 0.22, len * 0.8, bend * 0.7); c.strokeStyle = 'rgba(255,248,200,.75)'; c.stroke();
+    c.restore();
+  }
+  function leg(c, i, dx, dy, ex, ey, far, t) {
+    var s = S_[i], hx = s.x, hy = s.y + 4, kx = hx + dx, ky = hy + dy, fx = kx + ex, fy = ky + ey + Math.sin(t * 1.5 + i) * 1.6;
+    var dark = far ? '#B8690A' : '#F2A814', edge = '#7A3A00';
+    flame(c, kx, ky, Math.atan2(-ey, -ex) + 0.5 + Math.sin(t * 3 + i) * 0.1, 24, 11, -7, '#F26A12', '#FFD23F');
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    [[edge, 2.4], [dark, 0]].forEach(function (pass) {
+      c.strokeStyle = pass[0];
+      c.lineWidth = 15 + pass[1]; c.beginPath(); c.moveTo(hx, hy); c.quadraticCurveTo(hx + dx * 0.9, hy + dy * 0.25, kx, ky); c.stroke();
+      c.lineWidth = 9 + pass[1]; c.beginPath(); c.moveTo(kx, ky); c.lineTo(fx, fy); c.stroke();
+    });
+    if (!far) { c.strokeStyle = 'rgba(255,240,170,.85)'; c.lineWidth = 2.4; c.beginPath(); c.moveTo(hx - 2, hy - 1); c.quadraticCurveTo(hx + dx * 0.8, hy + dy * 0.2 - 2, kx - 1, ky - 2); c.lineTo(fx - 1, fy - 2); c.stroke(); }
+    var a = Math.atan2(ey, ex);
+    [-0.95, -0.32, 0.32, 0.95].forEach(function (o) {
+      var jx = fx + Math.cos(a + o) * 9, jy = fy + Math.sin(a + o) * 9;
+      c.strokeStyle = edge; c.lineWidth = 5.6; c.beginPath(); c.moveTo(fx, fy); c.lineTo(jx, jy); c.stroke();
+      c.strokeStyle = dark; c.lineWidth = 3.6; c.beginPath(); c.moveTo(fx, fy); c.lineTo(jx, jy); c.stroke();
+      c.beginPath(); c.moveTo(jx, jy); c.quadraticCurveTo(jx + Math.cos(a + o) * 8, jy + Math.sin(a + o) * 8, jx + Math.cos(a + o + 0.9) * 9, jy + Math.sin(a + o + 0.9) * 9);
+      c.strokeStyle = '#FFF4D0'; c.lineWidth = 2.2; c.stroke();
+    });
+  }
+  function body(c, t) {
+    var i, a, b;
+    // vây lưng hình lửa
+    for (i = N - 5; i >= 3; i -= 4) {
+      var s = S_[i], p = at(i, 0.72), back = Math.atan2(s.ty, s.tx), up = Math.atan2(s.ny, s.nx), diff = Math.atan2(Math.sin(back - up), Math.cos(back - up));
+      flame(c, p[0], p[1], up + diff * 0.42 + Math.sin(t * 3 - i * 0.35) * 0.09, s.r * 0.75 + 12, s.r * 0.62 + 3, diff > 0 ? 6 : -6, '#F4710F', '#FFE066');
+    }
+    c.beginPath();
+    for (i = 0; i <= N; i++) { a = at(i, 1); if (i) c.lineTo(a[0], a[1]); else c.moveTo(a[0], a[1]); }
+    for (i = N; i >= 0; i--) { b = at(i, -1); c.lineTo(b[0], b[1]); }
+    c.closePath();
+    c.fillStyle = '#F5AC12'; c.fill(); c.save(); c.clip();
+    // khối tròn: nhiều dải sáng tối dọc thân
+    function band(k, width, color) { c.strokeStyle = color; c.lineCap = 'round'; for (var j = 0; j < N; j += 3) { var e = Math.min(N, j + 3); c.lineWidth = S_[j].r * width; c.beginPath(); var q = at(j, k); c.moveTo(q[0], q[1]); for (var m = j + 1; m <= e; m++) { q = at(m, k); c.lineTo(q[0], q[1]); } c.stroke(); } }
+    band(0.42, 0.85, '#FFC928'); band(-0.15, 0.4, '#EC960A');
+    // vảy
+    c.lineWidth = 1.1;
+    [[0.74, 0], [0.38, 1], [0.02, 0], [-0.3, 1]].forEach(function (row) {
+      for (var j = 2 + row[1]; j < N - 2; j += 2) {
+        var s = S_[j], q = at(j, row[0]), r = s.r * 0.27, an = Math.atan2(s.ty, s.tx);
+        c.beginPath(); c.arc(q[0], q[1], r, an - 1.5, an + 1.5); c.strokeStyle = 'rgba(150,68,0,.78)'; c.stroke();
+        c.beginPath(); c.arc(q[0] - s.tx * 1.4, q[1] - s.ty * 1.4, r, an - 1, an + 1); c.strokeStyle = 'rgba(255,242,160,.75)'; c.stroke();
+      }
+    });
+    // bụng chia đốt
+    c.beginPath();
+    for (i = 0; i <= N; i++) { a = at(i, -0.46); if (i) c.lineTo(a[0], a[1]); else c.moveTo(a[0], a[1]); }
+    for (i = N; i >= 0; i--) { b = at(i, -1.05); c.lineTo(b[0], b[1]); }
+    c.closePath(); c.fillStyle = '#FFE9A6'; c.fill(); c.strokeStyle = '#B86A00'; c.lineWidth = 1; c.stroke();
+    for (i = 1; i < N - 3; i += 2) { a = at(i, -0.47); b = at(i + 1, -1.05); c.beginPath(); c.moveTo(a[0], a[1]); c.quadraticCurveTo((a[0] + b[0]) / 2 + S_[i].tx * 3, (a[1] + b[1]) / 2 + S_[i].ty * 3, b[0], b[1]); c.strokeStyle = '#D18F1C'; c.stroke(); }
+    band(-0.98, 0.22, 'rgba(120,45,0,.42)'); band(0.96, 0.2, 'rgba(130,50,0,.38)'); band(0.55, 0.12, 'rgba(255,253,222,.5)');
+    c.restore();
+    c.strokeStyle = '#8A4300'; c.lineWidth = 1.3; c.lineJoin = 'round';
+    [1, -1].forEach(function (k) { c.beginPath(); for (var j = 0; j <= N; j++) { var q = at(j, k); if (j) c.lineTo(q[0], q[1]); else c.moveTo(q[0], q[1]); } c.stroke(); });
+  }
+  function tail(c, t) {
+    var s = S_[N], a = Math.atan2(s.ty, s.tx);
+    [[-1.7, 30, 12, -9], [-1.15, 40, 14, -12], [-0.55, 34, 13, 8], [0.05, 38, 12, 11], [0.75, 24, 10, 9]].forEach(function (v, i) {
+      flame(c, s.x - s.tx * 4, s.y - s.ty * 4, a + v[0] * 0.8 - 0.25 + Math.sin(t * 1.6 - 8.4 - i * 0.55) * 0.24 + Math.sin(t * 3.2 + i * 1.3) * 0.06, v[1] * 0.92, v[2], v[3] + Math.sin(t * 2.4 + i) * 3, '#F2640E', '#FFE45C');
+    });
+  }
+  /* ---------- Đầu rồng: vẽ sẵn một lần để nét ---------- */
+  var head = document.createElement('canvas'), HK = 5, HW = 190, HH = 160, OX = 112, OY = 82;
+  var mane = document.createElement('canvas');
+  function paintMane() {
+    mane.width = HW * HK; mane.height = HH * HK;
+    var c = mane.getContext('2d'); c.scale(HK, HK); c.translate(OX, OY); c.lineJoin = 'round'; c.lineCap = 'round';
+    // bờm
+    [[8, -24, -1.05, 50, 17, 12], [14, -14, -0.6, 60, 19, 10], [17, -2, -0.18, 62, 19, 8], [16, 10, 0.25, 54, 18, -9], [10, 20, 0.7, 46, 16, -10], [0, 26, 1.2, 32, 13, -8]].forEach(function (m) { flame(c, m[0] - 4, m[1], m[2], m[3], m[4], m[5], '#E8480C', '#FFC226'); });
+    [[8, -18, -0.82, 38, 11, 8], [12, -6, -0.38, 42, 11, 6], [12, 6, 0.06, 40, 11, -5], [6, 16, 0.5, 32, 10, -6]].forEach(function (m) { flame(c, m[0], m[1], m[2], m[3], m[4], m[5], '#FF9A12', '#FFEC7A'); });
+  }
+  function paintHead() {
+    head.width = HW * HK; head.height = HH * HK;
+    var c = head.getContext('2d'); c.scale(HK, HK); c.translate(OX, OY); c.lineJoin = 'round'; c.lineCap = 'round';
+    // sừng
+    function horn(d, w, col) {
+      var p = new Path2D(d); c.strokeStyle = '#6E3600'; c.lineWidth = w + 2.2; c.stroke(p); c.strokeStyle = col; c.lineWidth = w; c.stroke(p);
+      c.strokeStyle = 'rgba(255,255,255,.65)'; c.lineWidth = w * 0.25; c.stroke(p);
+    }
+    horn('M-4 -26C2 -44 16 -52 34 -55M13 -47C12 -57 16 -64 22 -70M26 -53C34 -58 40 -60 46 -68', 4.6, '#D99016');
+    horn('M-18 -28C-16 -50 -4 -63 16 -72M-11 -53C-18 -60 -19 -68 -16 -76M2 -66C4 -72 5 -76 3 -81', 6, '#FFD65A');
+    // tai
+    shape(c, 'M4 -20C18 -36 34 -34 40 -30C30 -26 26 -14 12 -9Z', '#F7A81A', '#7A3A00', 1.2);
+    shape(c, 'M10 -20C19 -29 27 -30 33 -29C25 -24 21 -17 13 -14Z', '#C8350E');
+    // hàm dưới và miệng
+    shape(c, 'M-10 4C-30 12 -52 12 -72 8C-70 22 -64 30 -52 34C-34 42 -12 36 8 24C12 14 4 4 -10 4Z', '#7E0A0A', '#5A2400', 1);
+    shape(c, 'M-18 19C-34 16 -48 20 -62 15C-58 26 -44 29 -22 25Z', '#E8433A', '#8A1210', 0.8);
+    shape(c, 'M-66 24C-54 28 -36 28 -18 19C-8 14 2 10 10 12C14 24 2 36 -16 40C-36 45 -58 40 -66 24Z', grad(c, 0, 12, 0, 42, [[0, '#FFCE35'], [1, '#C77508']]), '#6E3600', 1.4);
+    shape(c, 'M-62 25L-59 16L-55 27ZM-50 28L-47 22L-43 28ZM-38 27L-35 21L-31 25Z', '#FFFDF0', '#8A5A10', 0.6);
+    // râu cằm
+    [[-46, 38, 1.35, 22, 8, -7], [-32, 40, 1.05, 28, 10, -8], [-18, 39, 0.8, 28, 10, -8], [-4, 33, 0.5, 30, 11, -8]].forEach(function (m) { flame(c, m[0], m[1] - 2, m[2], m[3], m[4], m[5], '#F4710F', '#FFDD55'); });
+    // hàm trên
+    var up = 'M14 -8C12 -28 -4 -36 -18 -31C-26 -34 -36 -28 -40 -18C-50 -17 -60 -18 -68 -22C-80 -26 -90 -18 -88 -8C-87 0 -82 6 -76 8C-66 5 -56 10 -45 8C-33 11 -22 9 -12 4C-2 10 12 6 14 -8Z';
+    shape(c, up, grad(c, -30, -32, -22, 14, [[0, '#FFF09A'], [0.4, '#FFC924'], [1, '#D9820A']]), '#6E3600', 1.5);
+    shape(c, 'M-76 6L-73 19L-68 7ZM-62 8L-60 15L-56 9ZM-50 9L-48 15L-44 9ZM-30 9L-28 18L-23 8Z', '#FFFDF0', '#8A5A10', 0.6);
+    c.strokeStyle = 'rgba(140,64,0,.8)'; c.lineWidth = 1.1;
+    [[-62, -14], [-54, -12], [-46, -11], [-58, -6], [-50, -4], [-8, -2], [0, -9], [-2, 2], [6, -1]].forEach(function (q) { c.beginPath(); c.arc(q[0], q[1], 4, -0.9, 1.5); c.stroke(); });
+    shape(c, 'M-84 -9C-70 -5 -50 -1 -22 -2', null, 'rgba(140,64,0,.75)', 1.2);
+    shape(c, 'M-72 -18C-62 -13 -50 -14 -40 -15', null, 'rgba(255,250,205,.9)', 2.2);
+    // mũi
+    shape(c, 'M-88 -12C-92 -24 -78 -31 -70 -24C-64 -18 -70 -9 -79 -11C-84 -12 -83 -18 -78 -18', grad(c, 0, -28, 0, -9, [[0, '#FFE56E'], [1, '#E89208']]), '#6E3600', 1.4);
+    // gò má và mắt
+    flame(c, -8, 1, 0.12, 34, 13, -9, '#F39A10', '#FFE45C');
+    shape(c, 'M-40 -17C-36 -28 -20 -29 -14 -18C-20 -9 -34 -9 -40 -17Z', '#FFFBEA', '#5A2400', 1.4);
+    c.fillStyle = '#E8330F'; c.beginPath(); c.arc(-28, -18, 6, 0, TAU); c.fill();
+    c.fillStyle = '#230600'; c.beginPath(); c.ellipse(-29, -18, 2, 5, 0.1, 0, TAU); c.fill();
+    c.fillStyle = '#fff'; c.beginPath(); c.arc(-31, -21, 1.8, 0, TAU); c.fill();
+    // mày lửa
+    [[-31, -28, -0.75, 24, 9, 9], [-25, -30, -0.4, 36, 11, 10], [-18, -28, -0.08, 34, 9, 8]].forEach(function (m) { flame(c, m[0], m[1], m[2], m[3], m[4], m[5], '#E8590C', '#FFE45C'); });
+    shape(c, 'M-45 -19C-40 -34 -24 -37 -10 -27C-20 -29 -31 -28 -39 -18Z', '#FFD53A', '#6E3600', 1.2);
+    // trán: bảo châu
+    c.fillStyle = '#E8261C'; c.strokeStyle = '#FFF0A8'; c.lineWidth = 1.6; c.beginPath(); c.arc(-4, -24, 4.2, 0, TAU); c.fill(); c.stroke();
+  }
+  paintMane(); paintHead();
+  function whisker(c, x, y, pts, t, ph) {
+    var w = function (k) { return Math.sin((t - 0.4) * 2.1 + ph + k) * (3 + k * 2.6); };
+    [['#8A4300', 3.6], ['#FFE680', 2]].forEach(function (v) {
+      c.strokeStyle = v[0]; c.lineWidth = v[1]; c.lineCap = 'round'; c.beginPath(); c.moveTo(x, y);
+      c.bezierCurveTo(pts[0], pts[1] + w(1), pts[2], pts[3] + w(2), pts[4], pts[5] + w(3)); c.stroke();
+    });
+  }
+  function pearl(c, x, y, t) {
+    var gr = c.createRadialGradient(x, y, 2, x, y, 28 + Math.sin(t * 3) * 3);
+    gr.addColorStop(0, 'rgba(255,250,215,.95)'); gr.addColorStop(0.45, 'rgba(255,205,70,.45)'); gr.addColorStop(1, 'rgba(255,190,60,0)');
+    c.fillStyle = gr; c.beginPath(); c.arc(x, y, 32, 0, TAU); c.fill();
+    for (var i = 0; i < 4; i++) flame(c, x + Math.cos(t * 1.3 + i * 1.57) * 9, y + Math.sin(t * 1.3 + i * 1.57) * 9, t * 1.3 + i * 1.57 + 0.9, 15, 7, 8, '#FF9A12', '#FFF0A0');
+    var p = c.createRadialGradient(x - 3, y - 4, 1, x, y, 11);
+    p.addColorStop(0, '#FFFFFF'); p.addColorStop(0.45, '#FFEFA0'); p.addColorStop(1, '#F08A0C');
+    c.fillStyle = p; c.beginPath(); c.arc(x, y, 11, 0, TAU); c.fill(); c.strokeStyle = '#FFF8D8'; c.lineWidth = 1; c.stroke();
+  }
+  function puff(c, x, y, k, alpha) {
+    c.save(); c.translate(x, y); c.scale(k, k); c.globalAlpha = alpha;
+    shape(c, 'M-34 10C-46 8 -44 -6 -32 -6C-34 -18 -16 -22 -10 -12C-8 -28 20 -28 22 -10C32 -18 46 -8 40 2C52 2 50 14 38 14C20 16 -20 14 -34 10Z', grad(c, 0, -22, 0, 14, [[0, '#FFF4C8'], [1, '#FFB93C']]), '#FFF0B0', 1.4);
+    shape(c, 'M-10 3C-20 4 -21 -9 -11 -9C-3 -9 -3 1 -9 0M20 2C8 4 6 -15 20 -14C32 -13 31 2 22 0', null, '#D9760C', 1.5);
+    c.restore();
+  }
+  var k = 1;
+  function fit() {
+    var w = cv.clientWidth; if (!w) return false;
+    var dpr = Math.min(2.5, window.devicePixelRatio || 1), pw = Math.round(w * dpr), ph = Math.round(w * H / W * dpr);
+    if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
+    k = pw / W; return true;
+  }
+  function draw(t) {
+    if (!fit()) return;
+    g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, W, H);
+    g.translate(0, YOFF);
+    pose(t);
+    puff(g, 232 + Math.sin(t * 0.5) * 9, 112 + Math.sin(t * 0.9) * 3, 0.8, 0.7); puff(g, 370 + Math.sin(t * 0.4 + 2) * 8, 150 + Math.sin(t * 0.9 + 2) * 3, 0.62, 0.8);
+    leg(g, 20, 8, 27, -19, 11, true, t); leg(g, 67, 7, 22, -17, 8, true, t);
+    tail(g, t); body(g, t);
+    leg(g, 60, -3, 25, -19, 8, false, t);
+    var bob = Math.sin(t * 1.6) * 2.6, s = S_[0];
+    var sl = slopeAt(t - 0.18), slM = slopeAt(t - 0.55), slW = slopeAt(t - 0.8);   // đầu → bờm → râu: càng xa càng trễ nhịp
+    g.save(); g.translate(s.x - 3, s.y + bob * 0.25); g.rotate(-0.07 + sl * 0.95); g.scale(0.9, 0.9);
+    g.save(); g.translate(12, 0); g.rotate((slM - sl) * 1.5 + Math.sin(t * 3.1 - 1) * 0.05); g.translate(-12, 0);
+    g.drawImage(mane, -OX, -OY, HW, HH); g.restore();
+    g.drawImage(head, -OX, -OY, HW, HH);
+    [[-78, -8, [-100, -26, -86, -54, -58, -58], 0], [-72, 0, [-98, 12, -92, 40, -112, 46], 2.2]].forEach(function (w) {
+      g.save(); g.translate(w[0], w[1]); g.rotate((slW - sl) * 1.8); g.translate(-w[0], -w[1]);
+      whisker(g, w[0], w[1], w[2], t, w[3]); g.restore();
+    });
+    g.restore();
+    pearl(g, 40, 140 + Math.sin(t * 1.9) * 4 + Math.sin(t * 1.6 - 1.3) * 5, t);
+    leg(g, 14, -13, 31, -27, 5, false, t);
+    puff(g, 118 + Math.sin(t * 0.6 + 1) * 7, 160 + Math.sin(t * 0.9 + 4) * 3, 0.66, 0.9);
+  }
+  var lastDraw = 0, still = false;
+  (function loop(ts) {
+    requestAnimationFrame(loop);
+    if (current !== 'home' || (still && reduceMotion)) return;
+    if (ts - lastDraw < 15) return;
+    lastDraw = ts; draw((ts || 0) / 1000); still = true;
+  })(0);
+  addEventListener('resize', function () { still = false; });
 })();
 
 // Nút loa
+(function () {
+  var m = $('#m-rules'), openBtn = $('#btn-rules');
+  function open() { m.classList.add('on'); var ok = $('#m-rules-ok'); if (ok) ok.focus(); }
+  function close() { m.classList.remove('on'); if (openBtn) openBtn.focus(); }
+  openBtn.addEventListener('click', open);
+  $('#m-rules-ok').addEventListener('click', close);
+  m.addEventListener('click', function (e) { if (e.target === m) close(); });
+  addEventListener('keydown', function (e) { if (e.key === 'Escape' && m.classList.contains('on')) close(); });
+})();
+
+/* ---------- Nhạc sảnh (piano Tết, nhúng sẵn trong file, lặp liền mạch) ---------- */
+var LobbyMusic = (function () {
+  var VOL = 0.5, bytes = null, mode = 'web', lastHold = true;
+  var buf = null, decoding = false, src = null, gain = null;                       // Web Audio (chính): cùng AudioContext với nhạc/tiếng game
+  var audio = null, gainNode = null, fadeT = 0, cur = 0;                           // thẻ <audio> (dự phòng nếu giải mã thất bại)
+  function getBytes() {
+    if (bytes) return bytes;
+    var bin = atob(document.getElementById('lobby-music-b64').textContent.replace(/\s+/g, ''));
+    bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  function inLobby() { return current === 'home' || current === 'lobby'; }
+  function want() { return inLobby() && !Sfx.isMuted() && !document.hidden; }
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* */ }
+
+  /* --- Chính: AudioBufferSource lặp trong đồ thị chung. Rời sảnh chỉ là hạ gain rồi stop nút nguồn,
+         không có thao tác pause/phiên âm thanh nào có thể làm treo AudioContext của game. --- */
+  function startWeb() {
+    var g = Sfx.graph(); if (!g) return;
+    var ctx = g.ctx;
+    if (ctx.state !== 'running') { var r = ctx.resume(); if (r && r.catch) r.catch(function () { /* */ }); }
+    if (!buf) {
+      if (decoding) return;
+      decoding = true;
+      var settled = false;
+      var ok = function (ab) { if (settled) return; settled = true; decoding = false; buf = ab; dlog('nhạc sảnh: đã giải mã ' + ab.duration.toFixed(0) + 's'); if (want()) startWeb(); };
+      var bad = function () { if (settled) return; settled = true; decoding = false; mode = 'html'; dlog('nhạc sảnh: giải mã lỗi → dùng thẻ audio'); if (want()) startHtml(); };
+      try { var pr = ctx.decodeAudioData(getBytes().buffer.slice(0), ok, bad); if (pr && pr.catch) pr.catch(bad); } catch (e) { bad(); }
+      return;
+    }
+    if (!src) {
+      gain = ctx.createGain(); gain.gain.value = 0; gain.connect(g.master);
+      src = ctx.createBufferSource(); src.buffer = buf; src.loop = true; src.connect(gain); src.start(0);
+      dlog('nhạc sảnh: bắt đầu (Web Audio)');
+    }
+    gain.gain.setTargetAtTime(VOL, ctx.currentTime, 0.6);
+  }
+  function stopWeb() {
+    if (!src) return;
+    var s = src, gn = gain; src = null; gain = null;
+    gn.gain.setTargetAtTime(0, gn.context.currentTime, 0.25);
+    setTimeout(function () { try { s.stop(); } catch (e) { /* */ } try { gn.disconnect(); } catch (e) { /* */ } }, 1500);
+    dlog('nhạc sảnh: dừng');
+  }
+
+  /* --- Dự phòng: thẻ <audio> đi qua cùng đồ thị --- */
+  function ensureAudio() {
+    if (audio) return audio;
+    audio = new Audio(URL.createObjectURL(new Blob([getBytes()], { type: 'audio/mpeg' })));
+    audio.loop = true; audio.preload = 'auto'; audio.volume = 0; audio.setAttribute('playsinline', '');
+    gainNode = Sfx.mediaOut(audio); if (gainNode) audio.volume = 1;
+    return audio;
+  }
+  function setVol(v) {
+    cur = v;
+    if (gainNode) { gainNode.gain.setTargetAtTime(v, gainNode.context.currentTime, 0.05); return; }
+    try { audio.volume = v; } catch (e) { /* */ }
+  }
+  function fadeTo(v, done) {
+    clearInterval(fadeT);
+    fadeT = setInterval(function () {
+      var d = v - cur;
+      if (Math.abs(d) < 0.04) { setVol(v); clearInterval(fadeT); if (done) done(); }
+      else setVol(Math.max(0, Math.min(1, cur + (d > 0 ? 0.025 : -0.06))));
+    }, 60);
+  }
+  function startHtml() {
+    var a = ensureAudio();
+    if (gainNode) Sfx.mediaOut(a);
+    if (a.paused) { var p = a.play(); if (p && p.catch) p.catch(function () { /* chờ lần chạm kế tiếp */ }); }
+    if (cur < VOL) fadeTo(VOL);
+  }
+  function stopHtml() { if (audio && !audio.paused) fadeTo(0, function () { audio.pause(); }); }
+
+  function sync() {
+    if (inLobby() !== lastHold) { lastHold = inLobby(); Sfx.holdMusic(lastHold); }   // chỉ khi đổi màn: nhạc game bật ngay, nhạc sảnh hạ dần
+    if (want()) { if (mode === 'web') startWeb(); else startHtml(); }
+    else { stopWeb(); stopHtml(); }
+  }
+  Sfx.holdMusic(true);
+  return {
+    sync: sync,
+    wants: function () { return want(); },
+    playing: function () { return mode === 'web' ? !!(src && buf && Sfx.ctxState() === 'running') : !!(audio && !audio.paused && Sfx.ctxState() === 'running'); },
+    debug: function () { return { mode: mode, decoded: !!buf, src: !!src, vol: +cur.toFixed(2) }; }
+  };
+})();
+
 var soundBtn = $('#btn-sound');
+/* ---------- Bộ điều khiển âm thanh trung tâm ----------
+   "Đang chờ" = chưa tắt tiếng nhưng trình duyệt chưa cho phát (AudioContext chưa chạy / nhạc sảnh chưa phát).
+   Cử chỉ đầu tiên ở bất kỳ đâu sẽ mở khoá và bắt đầu nhạc. */
+function audioWaiting() {
+  if (Sfx.isMuted()) return false;
+  if (Sfx.ctxState() !== 'running') return true;
+  return LobbyMusic.wants() && !LobbyMusic.playing();
+}
 function paintSound() {
-  var m = Sfx.isMuted(), label = m ? 'Bật âm thanh' : 'Tắt âm thanh';
+  var m = Sfx.isMuted(), w = audioWaiting(), label = m ? 'Bật âm thanh' : (w ? 'Chạm để bật nhạc' : 'Tắt âm thanh');
   soundBtn.classList.toggle('muted', m);
+  soundBtn.classList.toggle('waiting', w);
   soundBtn.setAttribute('aria-label', label); soundBtn.title = label;
 }
+function audioPump(tag) {
+  Sfx.ensure(); LobbyMusic.sync(); paintSound();
+  if (tag) dlog(tag);
+}
+window.BVN_AUDIO = {
+  status: function () {
+    var o = Sfx.debug(); o.screen = current; o.waiting = audioWaiting(); o.lobby = LobbyMusic.debug(); return o;
+  }
+};
+Sfx.onChange(paintSound);
 paintSound();
+var gestured = false, firstPressAt = 0, waitTriedAt = 0;
 soundBtn.addEventListener('click', function () {
-  var m = Sfx.toggle(); paintSound();
+  var now = performance.now();
+  // Lần chạm đầu tiên (hoặc đang chờ) vào loa chỉ để mở khoá nhạc, không được coi là "tắt tiếng"
+  if (!Sfx.isMuted() && ((firstPressAt && now - firstPressAt < 900) || (audioWaiting() && now - waitTriedAt > 2500))) {
+    waitTriedAt = now; firstPressAt = 0; audioPump('speaker tap = unlock');
+    toast('Đã bật nhạc', 1500, 'snd'); return;
+  }
+  var m = Sfx.toggle(); audioPump('speaker toggle');
   if (!m) Sfx.chime();
   toast(m ? 'Đã tắt âm thanh' : 'Đã bật âm thanh', 1500, 'snd');
 });
-['pointerdown', 'keydown'].forEach(function (ev) { document.addEventListener(ev, function () { Sfx.unlock(); }, { once: true, capture: true }); });
+['pointerdown', 'pointerup', 'touchstart', 'touchend', 'mousedown', 'click', 'keydown'].forEach(function (ev) {
+  document.addEventListener(ev, function () {
+    if (!gestured) {
+      gestured = true;
+      if (audioWaiting()) firstPressAt = performance.now();
+      dlog('first gesture (' + ev + '), waiting=' + audioWaiting());
+    }
+    Sfx.unlock(); LobbyMusic.sync(); paintSound();
+  }, { capture: true, passive: true });
+});
+document.addEventListener('visibilitychange', function () { audioPump('tab ' + (document.hidden ? 'hidden' : 'visible')); });
+addEventListener('pageshow', function () { audioPump('pageshow'); });
+addEventListener('focus', function () { audioPump('focus'); });
+// Đồng hồ giám sát: nếu nhạc bị treo (tab bị throttle, context 'interrupted'…) thì tự kéo dậy lại
+var audioBeat = 0;
+setInterval(function () {
+  if (document.hidden) return;
+  Sfx.ensure(); LobbyMusic.sync(); paintSound();
+  if (AUDIO_DEBUG && ++audioBeat % 5 === 0) dlog('heartbeat');
+}, 1000);
+if (AUDIO_DEBUG) {
+  var dbg = document.createElement('pre');
+  dbg.style.cssText = 'position:fixed;left:6px;bottom:6px;z-index:9999;margin:0;padding:6px 8px;max-width:calc(100vw - 12px);font:10px/1.35 ui-monospace,Menlo,monospace;color:#9fffa8;background:rgba(0,0,0,.78);border-radius:8px;pointer-events:none;white-space:pre-wrap';
+  document.body.appendChild(dbg);
+  setInterval(function () {
+    var st = BVN_AUDIO.status();
+    dbg.textContent = 'ctx=' + st.ctx + ' muted=' + st.muted + ' held=' + st.held + ' bgm=' + (st.timer ? 'ON' : 'off') + ' sched=' + st.sinceSched + 'ms\n' +
+      'screen=' + st.screen + ' waiting=' + st.waiting + ' lobby=' + JSON.stringify(st.lobby) + '\n' + window.__audioLog.join('\n');
+  }, 400);
+}
+setTimeout(function () { audioPump('boot (thử tự phát)'); }, 0);
+/* Cổng vào: nếu trình duyệt chặn tự phát, hiện màn "Vào chơi"; cú chạm vào đây mở khoá và nhạc phát ngay */
+(function () {
+  var gate = document.getElementById('enter-gate'); if (!gate) return;
+  function hide() { gate.classList.remove('on'); setTimeout(function () { gate.style.display = 'none'; }, 450); }
+  function enter() { Sfx.unlock(); LobbyMusic.sync(); paintSound(); hide(); }
+  gate.addEventListener('click', enter);
+  gate.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); enter(); } });
+  setTimeout(function () {
+    Sfx.ensure(); LobbyMusic.sync();
+    if (!gestured && !Sfx.isMuted() && Sfx.ctxState() !== 'running') gate.classList.add('on'); else gate.style.display = 'none';
+  }, 500);
+})();
+// Tiếng bấm nút
+document.addEventListener('click', function (e) {
+  var b = e.target.closest && e.target.closest('button');
+  if (b && !b.disabled && b !== soundBtn && !b.hasAttribute('data-quiet') && !b.hasAttribute('data-cheer')) Sfx.click();
+}, true);
 
 // Hộp thoại
 function askName(btnLabel) {
@@ -421,11 +1079,10 @@ function onState(s) {
 function resetMatchUI() {
   sel = null; pending = false;
   drawn = ''; drawnMatch = null; resultShown = null;
-  spinFx = { match: null, rattled: false, revealed: false, count: 0 };
+  spinFx = freshSpin(null); clearOracle();
   ['#pieces', '#sparks', '#feed', '#r-score', '#hint'].forEach(function (q) { $(q).innerHTML = ''; });
   ['#winline', '#last', '#ghost', '#ghost-tip'].forEach(function (q) { $(q).style.display = 'none'; });
-  ['#result', '#stick', '#reveal'].forEach(function (q) { $(q).classList.remove('show'); });
-  $('#count').style.visibility = 'hidden';
+  ['#result'].forEach(function (q) { $(q).classList.remove('show'); });
   screens.game.classList.remove('over', 'spec');
   var rw = $('#r-wait'); if (rw) rw.remove();
   var mc = $('#mini-c'); mc.getContext('2d').clearRect(0, 0, mc.width, mc.height);
@@ -573,7 +1230,7 @@ var Local = {
   now: function () { return performance.now(); },
   start: function (name, lv) {
     this.stop(); this.level = lv;
-    this.st = { local: true, v: VERSION, code: null, phase: 'lobby', level: lv,
+    this.st = { local: true, v: VERSION, code: null, phase: 'lobby', level: lv, waitShake: false, fortune: null,
       players: [{ seat: 0, name: name, online: true }, { seat: 1, name: 'Máy · ' + LEVELS[lv], online: true }],
       spectators: [], xSeat: 0, turn: 1, clocks: { 1: CLOCK_MS, 2: CLOCK_MS }, score: [0, 0], round: 0, matchId: null,
       board: new Array(N * N).fill(0), moveCount: 0, lastMove: null, winLine: null, result: null, phaseEndsAt: 0, turnStart: 0,
@@ -595,13 +1252,18 @@ var Local = {
     this.stop();
     st.board = new Array(N * N).fill(0); st.moveCount = 0; st.lastMove = null; st.winLine = null; st.result = null; st.round += 1;
     st.matchId = 'ai-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
-    st.xSeat = Math.random() < 0.5 ? 0 : 1; st.turn = 1; st.clocks = { 1: CLOCK_MS, 2: CLOCK_MS };
-    st.phase = 'spin'; st.phaseEndsAt = this.now() + SPIN_MS; this.emit();
+    st.xSeat = null; st.fortune = null; st.turn = 1; st.clocks = { 1: CLOCK_MS, 2: CLOCK_MS };
+    st.phase = 'spin'; st.phaseEndsAt = 0; st.waitShake = true; st.spinMs = CAST_MS; this.emit();
+    this.tick = setInterval(function () { self.checkTime(); }, 200);
+  },
+  shake: function () {
+    var self = this, st = this.st; if (!st || st.phase !== 'spin' || !st.waitShake) return;
+    st.waitShake = false; st.xSeat = Math.random() < 0.5 ? 0 : 1; st.fortune = Math.floor(Math.random() * FORTUNES.length);
+    st.phaseEndsAt = this.now() + CAST_MS; this.emit();
     this.timers.push(setTimeout(function () {
       st.phase = 'countdown'; st.phaseEndsAt = self.now() + COUNT_MS; self.emit();
       self.timers.push(setTimeout(function () { st.phase = 'play'; st.turnStart = self.now(); st.phaseEndsAt = 0; self.emit(); self.maybeAI(); }, COUNT_MS));
-    }, SPIN_MS));
-    this.tick = setInterval(function () { self.checkTime(); }, 200);
+    }, CAST_MS));
   },
   checkTime: function () {
     var st = this.st; if (st.phase !== 'play') return;
@@ -713,37 +1375,78 @@ $('#btn-copy').addEventListener('click', function () {
   else toast('Mã phòng: ' + code);
 });
 
-/* ================= Gieo quẻ ================= */
-var spinFx = { match: null, rattled: false, revealed: false, count: 0 };
-function renderSpin() {
-  var s = S;
-  if (spinFx.match !== s.matchId) {
-    spinFx = { match: s.matchId, rattled: false, revealed: false, count: 0 };
-    $('#stick').classList.remove('show'); $('#reveal').classList.remove('show');
-    $('#count').style.visibility = 'hidden';
-  }
-  var xName = nameOf(s.xSeat), oName = nameOf(1 - s.xSeat);
-  $('#stick-name').textContent = xName;
-  $('#as-x').textContent = xName; $('#as-o').textContent = oName;
+/* ================= Gieo quẻ đầu năm ================= */
+// Thứ tự phải khớp FORTUNE_COUNT trong BVN_Engine
+var FORTUNES = [
+  { no: 8, rank: 'ĐẠI CÁT', name: 'Mai Vàng Khai Lộc', verse: ['Sân trước mai vàng bung nụ sớm', 'Cửa nhà lộc mới gõ đầu năm'], wish: 'Chúc bạn năm mới tiền vào như nước, việc gì khởi đầu cũng hanh thông.' },
+  { no: 12, rank: 'TRUNG CÁT', name: 'Én Báo Tin Xuân', verse: ['Én liệng ngang trời mang tin tốt', 'Người xa rồi cũng sẽ về gần'], wish: 'Chúc bạn sum vầy ấm áp, tin vui tìm đến đúng lúc mong chờ.' },
+  { no: 18, rank: 'ĐẠI CÁT', name: 'Rồng Vàng Cưỡi Mây', verse: ['Mây lành nâng bước rồng bay bổng', 'Chí lớn gặp thời toả sáng danh'], wish: 'Chúc bạn công danh thăng tiến, thi đâu đỗ đó, làm đâu thắng đó.' },
+  { no: 23, rank: 'TIỂU CÁT', name: 'Lộc Non Đầu Cành', verse: ['Chồi biếc tuy còn đang nhỏ bé', 'Chăm đều ắt có buổi sum suê'], wish: 'Chúc bạn bền lòng vun đắp, mỗi ngày thêm một chút niềm vui.' },
+  { no: 27, rank: 'THƯỢNG CÁT', name: 'Đào Hồng Đón Duyên', verse: ['Gió nhẹ đưa hương đào trước ngõ', 'Duyên lành gõ cửa lúc xuân sang'], wish: 'Chúc bạn tình thân thắm thiết, đi đâu cũng gặp người quý mến.' },
+  { no: 36, rank: 'ĐẠI CÁT', name: 'Phúc Mãn Đường', verse: ['Bếp lửa bánh chưng hồng suốt tối', 'Trong nhà đầy ắp tiếng cười vui'], wish: 'Chúc gia đình bạn phúc đầy nhà, ông bà mạnh khoẻ, con cháu thảo hiền.' },
+  { no: 39, rank: 'CÁT', name: 'Thuyền Xuôi Gió Thuận', verse: ['Buồm căng gió thuận ra khơi sớm', 'Chèo vững tay thì bến chẳng xa'], wish: 'Chúc bạn đi đường bình an, kế hoạch trong năm thuận buồm xuôi gió.' },
+  { no: 45, rank: 'THƯỢNG CÁT', name: 'Trăng Rằm Viên Mãn', verse: ['Trăng đầu năm mới tròn như ước', 'Điều mong đã lâu sắp vẹn toàn'], wish: 'Chúc bạn tâm nguyện thành hiện thực, mọi chuyện đều tròn đầy.' },
+  { no: 56, rank: 'TRUNG CÁT', name: 'Giếng Ngọt Mạch Sâu', verse: ['Mạch nước âm thầm trong lòng đất', 'Càng khơi càng mát, chẳng hề vơi'], wish: 'Chúc bạn học hành tấn tới, công sức bỏ ra đều được đền đáp.' },
+  { no: 68, rank: 'ĐẠI CÁT', name: 'Lộc Phát Đầy Kho', verse: ['Lúa chín vàng đồng, kho chật chỗ', 'Bao hồng trao tặng khắp gần xa'], wish: 'Chúc bạn phát tài phát lộc, rủng rỉnh cả năm mà lòng vẫn thảnh thơi.' },
+  { no: 79, rank: 'TIỂU CÁT', name: 'Mưa Xuân Nhè Nhẹ', verse: ['Mưa bụi giăng nhè trên lối cũ', 'Đợi chừng một chút nắng lên ngay'], wish: 'Chúc bạn vững tâm trước chuyện nhỏ, may mắn đến chậm mà chắc.' },
+  { no: 88, rank: 'THƯỢNG CÁT', name: 'Thọ Tỷ Tùng Xanh', verse: ['Tùng đứng trên non xanh bốn tiết', 'Sức bền vượt gió, tuổi thêm dày'], wish: 'Chúc bạn và người thân dồi dào sức khoẻ, vạn sự an khang.' }
+];
+var CAST_MS = 7500;   // mốc thời gian chuẩn của màn gieo quẻ
+var spinFx;
+function freshSpin(match) { return { match: match, sent: false, rattled: false, rose: false, flown: false, opened: false, count: 0 }; }
+spinFx = freshSpin(null);
+function clearOracle() {
+  $('#oracle').classList.remove('on'); $('#qcard').classList.remove('open'); $('#reveal').classList.remove('show');
+  $('#pick').classList.remove('up', 'gone'); $('#tube').classList.remove('shake'); $('#count').style.visibility = 'hidden';
+  ['#q-no', '#q-rank', '#q-name', '#q-verse', '#q-wish', '#spin-title', '#as-x', '#as-o'].forEach(function (q) { $(q).textContent = ''; });
+}
+function fortuneIndex(s) {
+  if (typeof s.fortune === 'number') return s.fortune % FORTUNES.length;
+  var h = 0, id = String(s.matchId); for (var i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+  return h % FORTUNES.length;
+}
+// Chỉ đổ nội dung quẻ vào trang đúng lúc lá thăm bay ra
+function fillOracle() {
+  var s = S, f = FORTUNES[fortuneIndex(s)], xName = nameOf(s.xSeat);
+  $('#q-no').textContent = 'THẺ XĂM SỐ ' + f.no; $('#q-rank').textContent = f.rank; $('#q-name').textContent = f.name;
+  $('#q-verse').innerHTML = f.verse.map(esc).join('<br>'); $('#q-wish').textContent = f.wish;
+  $('#as-x').textContent = xName; $('#as-o').textContent = nameOf(1 - s.xSeat);
   $('#spin-title').textContent = (isPlayer() && s.you.seat === s.xSeat ? 'Bạn' : xName) + ' đi trước!';
+}
+function renderSpin() {
+  if (spinFx.match !== S.matchId) { spinFx = freshSpin(S.matchId); clearOracle(); }
   spinTick();
 }
 function spinTick() {
   if (!S || current !== 'spin') return;
-  var left = S.phaseEndsAt - S.serverNow - (performance.now() - recvAt);
-  var phase = S.phase;
-  var reveal = phase === 'countdown' || left < 1100;
-  $('#tube').classList.toggle('shake', phase === 'spin' && !reveal);
-  $('#st1').classList.toggle('on', phase === 'spin' && !reveal);
-  $('#st2').classList.toggle('on', phase === 'spin' && reveal);
-  $('#st3').classList.toggle('on', phase === 'countdown');
-  if (phase === 'spin' && !spinFx.rattled && !reveal) { spinFx.rattled = true; Sfx.rattle(Math.max(300, left - 1100)); }
-  if (reveal && !spinFx.revealed) {
-    spinFx.revealed = true;
-    $('#stick').classList.add('show'); $('#reveal').classList.add('show');
-    Sfx.drop(); setTimeout(function () { Sfx.ting(); }, 250);
+  var s = S, since = performance.now() - recvAt, waiting = s.phase === 'spin' && !!s.waitShake;
+  var btn = $('#btn-shake'), note = $('#cast-note');
+  if (waiting) {
+    var can = isPlayer();
+    btn.style.display = can ? '' : 'none'; btn.disabled = spinFx.sent;
+    $('#tube').classList.toggle('shake', spinFx.sent);
+    var auto = s.autoAt ? Math.max(0, Math.ceil((s.autoAt - s.serverNow - since) / 1000)) : 0;
+    note.textContent = (can ? 'Thành tâm khấn nguyện rồi bấm lắc' : 'Chờ người chơi lắc ống xăm') + (auto ? ' · tự lắc sau ' + auto + 's' : '');
+    steps(1);
+    return;
   }
-  if (phase === 'countdown') {
+  btn.style.display = 'none';
+  var left = s.phaseEndsAt - s.serverNow - since;
+  var total = s.spinMs || SPIN_MS;
+  var t = s.phase === 'countdown' ? CAST_MS : (total - left) * (CAST_MS / total);
+  note.textContent = t < 2000 ? 'Đang xóc ống xăm…' : 'Một thẻ xăm đang trồi lên…';
+  $('#tube').classList.toggle('shake', t < 2000);
+  if (t < 1700 && !spinFx.rattled) { spinFx.rattled = true; Sfx.rattle(Math.max(300, 2000 - t)); }
+  if (t >= 2000 && !spinFx.rose) { spinFx.rose = true; $('#pick').classList.add('up'); if (t < 2900) Sfx.drop(); }
+  if (t >= 2950 && !spinFx.flown) { spinFx.flown = true; fillOracle(); $('#pick').classList.add('gone'); $('#oracle').classList.add('on'); $('#oracle').scrollTop = 0; }
+  if (t >= 3650 && !spinFx.opened) {
+    spinFx.opened = true; $('#qcard').classList.add('open'); $('#reveal').classList.add('show');
+    var big = FORTUNES[fortuneIndex(s)].rank === 'ĐẠI CÁT';
+    Sfx.reveal(big);
+    if (big) Fx.festival(7); else Fx.firework();
+  }
+  steps(s.phase === 'countdown' ? 3 : t < 2000 ? 1 : 2);
+  if (s.phase === 'countdown') {
     var n = Math.max(1, Math.ceil(left / 1000));
     $('#count').style.visibility = 'visible';
     if (spinFx.count !== n) {
@@ -754,6 +1457,17 @@ function spinTick() {
     }
   }
 }
+function steps(k) { [1, 2, 3].forEach(function (i) { $('#st' + i).classList.toggle('on', i === k); }); }
+$('#btn-shake').addEventListener('click', function () {
+  if (!S || !S.waitShake || !isPlayer() || spinFx.sent) return;
+  spinFx.sent = true; spinFx.rattled = true; this.disabled = true;
+  $('#tube').classList.add('shake'); Sfx.rattle(2000);
+  if (mode === 'ai') { Local.shake(); return; }
+  var match = S.matchId;
+  Net.send('shake', { matchId: match }).then(function (j) {
+    if (!j.ok && S && S.matchId === match && S.waitShake) { spinFx.sent = false; spinFx.rattled = false; toast(j.error); }
+  });
+});
 
 /* ================= Bàn cờ: phóng to, kéo, chạm ================= */
 var wrap = $('#board-wrap'), boardEl = $('#board');
@@ -941,6 +1655,12 @@ function renderGame(prev) {
   var sl = s.score[leftSeat], sr = s.score[rightSeat];
   $('#g-room').textContent = s.local ? ('Chơi với máy · ' + LEVELS[s.level] + ' · Ván ' + s.round) : ('Phòng ' + s.code + ' · Ván ' + s.round);
   $('#g-score-h').textContent = 'Tỷ số ' + sl + ' – ' + sr;
+  var gf = $('#g-first');
+  if (s.xSeat === null || s.xSeat === undefined) gf.hidden = true;
+  else {
+    gf.hidden = false;
+    $('#g-first-nm').textContent = (!spec && s.xSeat === s.you.seat) ? 'Bạn' : nameOf(s.xSeat);
+  }
   $('#g-score').textContent = sl + ' – ' + sr;
   [['#card-l', leftSeat], ['#card-r', rightSeat]].forEach(function (pair) {
     var card = $(pair[0]), seat = pair[1], sym = symOf(seat), p = s.players[seat] || { name: '…', online: false };
@@ -951,7 +1671,7 @@ function renderGame(prev) {
   });
   // Âm thanh & theo dõi nước đi mới
   if (prev && prev.round === s.round && s.moveCount > prev.moveCount && s.lastMove) {
-    Sfx.place();
+    Sfx.place(s.board.charCodeAt(s.lastMove[0] * N + s.lastMove[1]) - 48);
     if (!myTurn() || s.phase === 'over') { /* */ }
     View.ensureVisible(s.lastMove[0], s.lastMove[1]);
   }
@@ -1040,15 +1760,18 @@ function celebrate() {
   var s = S, r = s.result || {}, me = s.you.seat, spec = !isPlayer();
   var iWon = !spec && r.winnerSeat === me;
   var lost = !spec && r.winnerSeat !== null && r.winnerSeat !== me;
-  if (lost) Sfx.lose(); else Sfx.ting();
-  if (r.reason === 'draw') return;
+  if (r.reason === 'draw') { Sfx.ting(); return; }
+  if (lost) Sfx.lose(); else Sfx.victory();
   setTimeout(function () {
     if (!S || S.matchId !== s.matchId) return;
     var p;
     if (s.winLine) { var a = s.winLine[0], b = s.winLine[s.winLine.length - 1]; p = View.screenOf((a[0] + b[0]) / 2, (a[1] + b[1]) / 2); }
     else { var wr = View.rect(); p = { x: wr.left + wr.width / 2, y: wr.top + wr.height / 2 }; }
     Fx.confetti(p.x, p.y);
-    if (iWon || spec) { setTimeout(function () { Fx.firework(); Sfx.boom(); }, 600); }
+    if (iWon || spec) {
+      Fx.festival(9);
+      [1400, 2700].forEach(function (ms) { setTimeout(function () { if (S && S.matchId === s.matchId && S.phase === 'over') { Fx.festival(6); Fx.confetti(innerWidth * Math.random(), innerHeight * 0.45); } }, ms); });
+    }
   }, 420);
 }
 
@@ -1076,7 +1799,6 @@ $$('.chip[data-level]').forEach(function (b) {
   b.addEventListener('click', function () {
     level = b.dataset.level;
     $$('.chip[data-level]').forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
-    Sfx.select();
   });
 });
 $('#btn-create').addEventListener('click', createRoom);
@@ -1085,7 +1807,7 @@ $('#join-form').addEventListener('submit', function (e) { e.preventDefault(); jo
 $('#join-code').addEventListener('input', function (e) { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4); });
 
 // Khởi động
-show('home'); screens.home.classList.add('on');
+show('home'); screens.home.classList.add('on'); document.body.classList.add('at-home');
 var qp = new URLSearchParams(location.search).get('room');
 if (qp) joinRoom(qp);
 window.BVN = { version: VERSION, checkWin: checkWin, AI: AI, state: function () { return S; } };

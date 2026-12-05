@@ -1,4 +1,4 @@
-# Bảy Viên Ngọc Caro · Phiên bản 1.0.1
+# 7 Viên Ngọc Caro · Phiên bản 1.2.0
 
 Game caro 7 quân ngày Tết, chạy ngay trong trình duyệt và không cần cài đặt.
 
@@ -6,13 +6,13 @@ Game caro 7 quân ngày Tết, chạy ngay trong trình duyệt và không cần
 
 | File | Dùng để |
 |---|---|
-| `bay-vien-ngoc-caro-v1.0.1.html` | Toàn bộ game: giao diện, hiệu ứng, âm thanh, máy (AI) và mã QR. |
+| `bay-vien-ngoc-caro-v1.2.0.html` | Toàn bộ game: giao diện, hiệu ứng, âm thanh, máy (AI) và mã QR. |
 | `server.js` | Máy chủ cho chế độ online: tạo phòng, đồng bộ bàn cờ, tính đồng hồ. Không cần cài thêm thư viện nào. |
 | `package.json` | Thông tin để dịch vụ đám mây biết cách chạy máy chủ. |
 
 ## Chơi với máy (không cần máy chủ)
 
-Mở thẳng file `bay-vien-ngoc-caro-v1.0.1.html` bằng trình duyệt. Chọn độ khó Dễ, Trung bình hoặc Khó, rồi bấm **Chơi với máy**.
+Mở thẳng file `bay-vien-ngoc-caro-v1.2.0.html` bằng trình duyệt. Chọn độ khó Dễ, Trung bình hoặc Khó, rồi bấm **Chơi với máy**.
 
 ## Đưa lên GitHub Pages (chơi online, không cần máy chủ)
 
@@ -83,10 +83,11 @@ Ví dụ bạn để file HTML trên GitHub Pages. Khi đó thêm dòng sau vào
   - một người chơi bấm **Rời phòng**, hoặc
   - một người chơi mất kết nối quá 60 giây.
 - Nếu chỉ lỡ tải lại trang, bạn vẫn vào lại đúng chỗ của mình trong thời gian đó.
-- Font chữ lấy từ Google Fonts. Âm thanh do game tự tạo bằng code. Không dùng hình ảnh hay âm thanh có bản quyền.
+- Font chữ lấy từ Google Fonts. Hiệu ứng âm thanh do game tự tạo bằng code. Nhạc nền sảnh là bản piano của Trí Nhật Piano (không thuộc giấy phép MIT).
 
 ## Lịch sử phiên bản
 
+- **1.2.0**: người chơi tự bấm lắc ống xăm để gieo quẻ (quá 30 giây thì tự lắc), nhạc nền Tết và hiệu ứng mới.
 - **1.0.1**
   - Sửa nút loa: bấm bật tiếng sẽ nghe tiếng chuông xác nhận và hiện thông báo "Đã bật âm thanh" hoặc "Đã tắt âm thanh".
   - Icon đổi rõ trạng thái: nút đỏ có sóng âm là đang bật, nút trắng có dấu ✕ là đang tắt.

@@ -56,7 +56,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   console.log('Kết quả:', JSON.stringify(fin.result), 'tỷ số', fin.score, 'hàng', fin.winLine && fin.winLine.length);
   // Chơi với máy (mở file trực tiếp, không cần máy chủ)
   const D = await page(phone);
-  await D.goto('file://' + path.join(__dirname, '..', 'dist', 'bay-vien-ngoc-caro-v1.0.1.html'));
+  await D.goto('file://' + path.join(__dirname, '..', 'dist', 'bay-vien-ngoc-caro-v1.2.0.html'));
   await D.click('.chip[data-level="kho"]'); await D.click('#btn-ai'); await D.fill('#m-name-i', 'Hạt Dưa'); await D.click('#m-name-ok');
   await D.waitForSelector('#scr-game.on', { timeout: 9000 }); await wait(400);
   let moves = 0;

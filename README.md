@@ -1,4 +1,4 @@
-# Bảy Viên Ngọc Caro · Phiên bản 1.0.1
+# 7 Viên Ngọc Caro · Phiên bản 1.2.0
 
 Game caro 7 quân ngày Tết, chạy ngay trong trình duyệt. Chơi online qua WebRTC hoặc chơi với máy.
 
@@ -23,3 +23,5 @@ npm test                      # kiểm thử (build trước; phần P2P cần P
 ## Giấy phép
 
 [MIT](LICENSE). `src/vendor/qrcode.js` thuộc bản quyền Kazuhiko Arase (MIT).
+
+Bản nhạc nền `src/lobby-music.mp3` (cũng được nhúng trong `index.html`) của **Trí Nhật Piano**, dùng theo sự cho phép dành cho game này. Bản nhạc **không** thuộc giấy phép MIT: không được sao chép hay dùng lại nếu chưa được tác giả đồng ý.

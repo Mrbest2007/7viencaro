@@ -29,7 +29,7 @@ t('Chéo ngược 7 quân bị chặn 2 đầu → chưa thắng', () => { const
 t('Bị cắt ngang bởi quân đối phương → chưa thắng', () => { const b = board([...line(10, 5, 3, 1), [10, 8, 2], ...line(10, 9, 4, 1)]); assert(!checkWin(b, 10, 9, 1)); });
 
 console.log('Bản luật trong HTML trùng với máy chủ');
-const html = fs.readFileSync(path.join(__dirname, '..', 'dist', 'bay-vien-ngoc-caro-v1.0.1.html'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '..', 'dist', 'bay-vien-ngoc-caro-v1.2.0.html'), 'utf8');
 const app = html.split('<script>').pop().split('</script>')[0];
 const cw = app.slice(app.indexOf('function checkWin'), app.indexOf('/* ================= Máy (AI)'));
 const clientCheck = new Function('N', 'WIN', cw + '; return checkWin;')(25, 7);

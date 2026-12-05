@@ -1,8 +1,8 @@
 'use strict';
 /*
- * Bảy Viên Ngọc Caro — máy chủ phiên bản 1.0.1
+ * Bảy Viên Ngọc Caro — máy chủ phiên bản 1.2.0
  * Node.js thuần, không cần cài thư viện. Chạy: node server.js
- * - Phục vụ file game (bay-vien-ngoc-caro-v1.0.1.html) tại "/"
+ * - Phục vụ file game (bay-vien-ngoc-caro-v1.2.0.html) tại "/"
  * - Đồng bộ phòng bằng Server-Sent Events (GET /events) + POST /api
  * - Chỉ giữ phòng trong bộ nhớ; không lưu tên thật, email hay dữ liệu cá nhân nào.
  */
@@ -11,14 +11,16 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '1.0.1';
+const VERSION = '1.2.0';
 const PORT = Number(process.env.PORT) || 3000;
-const HTML_FILE = path.join(__dirname, 'bay-vien-ngoc-caro-v1.0.1.html');
+const HTML_FILE = path.join(__dirname, 'bay-vien-ngoc-caro-v1.2.0.html');
 
 const N = 25;                 // bàn cờ 25×25
 const WIN = 7;                // 7 quân liên tiếp
 const CLOCK_MS = 3 * 60 * 1000;
-const SPIN_MS = 3400;         // thời gian gieo quẻ
+const SPIN_MS = 7500;         // thời gian diễn hoạt gieo quẻ (tính từ lúc bấm lắc)
+const AUTO_SHAKE_MS = 30000;  // không ai bấm thì tự lắc để ván không bị treo
+const FORTUNE_COUNT = 12;
 const COUNT_MS = 3000;        // đếm ngược 3 giây
 const GRACE_MS = 60 * 1000;   // người chơi mất kết nối quá 60 giây thì đóng phòng
 const MAX_ROOMS = 1000;
@@ -91,6 +93,7 @@ function publicState(room, token) {
     players: room.players.map((p, i) => ({ seat: i, name: p.name, online: p.clients.size > 0 })),
     spectators: [...room.spectators.values()].map((s) => s.name),
     xSeat: room.xSeat, turn: room.turn,
+    waitShake: !!room.waitShake, autoAt: room.autoAt || 0, fortune: room.fortune, spinMs: SPIN_MS,
     clocks: { 1: remaining(room, 1), 2: remaining(room, 2) },
     serverNow: now(), score: room.score, round: room.round, matchId: room.matchId,
     board: room.board.join(''), moveCount: room.moveCount, lastMove: room.lastMove,
@@ -123,9 +126,20 @@ function startRound(room) {
   room.board = emptyBoard(); room.moveCount = 0; room.lastMove = null;
   room.winLine = null; room.result = null; room.round += 1;
   room.matchId = crypto.randomBytes(16).toString('hex');
-  room.xSeat = crypto.randomInt(2);          // gieo quẻ: ai trúng thì cầm X (Hoa Mai) và đi trước
+  room.xSeat = null; room.fortune = null;    // chưa lắc thì chưa có kết quả
   room.turn = 1; room.clocks = { 1: CLOCK_MS, 2: CLOCK_MS };
-  room.phase = 'spin'; room.phaseEndsAt = now() + SPIN_MS;
+  room.phase = 'spin'; room.phaseEndsAt = 0; room.waitShake = true; room.autoAt = now() + AUTO_SHAKE_MS;
+  broadcast(room);
+  room.timers.push(setTimeout(() => shake(room), AUTO_SHAKE_MS));
+}
+
+function shake(room) {
+  if (!rooms.has(room.code) || room.phase !== 'spin' || !room.waitShake) return;
+  room.timers.forEach(clearTimeout); room.timers = [];
+  room.waitShake = false; room.autoAt = 0;
+  room.xSeat = crypto.randomInt(2);          // ai trúng thì cầm X (Hoa Mai) và đi trước
+  room.fortune = crypto.randomInt(FORTUNE_COUNT);
+  room.phaseEndsAt = now() + SPIN_MS;
   broadcast(room);
   room.timers.push(setTimeout(() => {
     if (!rooms.has(room.code)) return;
@@ -212,6 +226,11 @@ function handleApi(body) {
       if (room.phase !== 'over') return { ok: false, error: 'Ván chưa kết thúc' };
       startRound(room); return { ok: true };
     }
+    case 'shake': {
+      if (seat < 0) return { ok: false, error: 'Chỉ người chơi mới lắc ống xăm được' };
+      if (body.matchId && body.matchId !== room.matchId) return { ok: false, error: 'Ván đó đã kết thúc' };
+      shake(room); return { ok: true };
+    }
     case 'move': {
       if (seat < 0) return { ok: false, error: 'Khán giả không đặt quân được' };
       if (body.matchId && body.matchId !== room.matchId) return { ok: false, error: 'Ván đó đã kết thúc' };
@@ -274,7 +293,7 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
     fs.readFile(HTML_FILE, (err, data) => {
-      if (err) { res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Thiếu file bay-vien-ngoc-caro-v1.0.1.html cạnh server.js'); }
+      if (err) { res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Thiếu file bay-vien-ngoc-caro-v1.2.0.html cạnh server.js'); }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
       res.end(data);
     });
