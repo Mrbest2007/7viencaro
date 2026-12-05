@@ -1,0 +1,14 @@
+{
+  "name": "bay-vien-ngoc-caro",
+  "version": "1.0.1",
+  "description": "Bảy Viên Ngọc Caro – game caro 7 quân ngày Tết, chơi online trong trình duyệt",
+  "main": "server.js",
+  "scripts": {
+    "build": "node build.js",
+    "start": "node dist/server.js",
+    "test": "node test/rules.test.js && node test/server.test.js && node test/p2p.test.js"
+  },
+  "engines": { "node": ">=18" },
+  "private": true,
+  "license": "MIT"
+}
